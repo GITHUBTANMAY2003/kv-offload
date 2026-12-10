@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kvoff"
+version = "0.0.1"
+description = "A hierarchical KV-cache offloader (GPU -> CPU RAM -> SSD) for LLM inference."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = ["torch", "numpy", "pyyaml"]
+
+[project.optional-dependencies]
+dev = ["pytest", "pandas", "matplotlib"]
+
+[tool.setuptools.packages.find]
+include = ["kvoff*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
