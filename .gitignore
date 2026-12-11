@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# kv-offload: downloaded datasets and trained checkpoints
+data/
+checkpoints/

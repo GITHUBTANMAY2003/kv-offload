@@ -1,1 +1,251 @@
-"""Phase 1: a tiny GPT (~4 layers) built from scratch, with multi-head causal attention."""
+"""Phase 1: a tiny GPT (~4 layers) built from scratch, with multi-head causal attention.
+
+Everything here is written out by hand so each step of attention is visible.
+There is deliberately no KV cache: `generate` re-runs the whole sequence every
+step. That slow version is the correctness and speed baseline for Phase 2.
+
+Shape legend used in the comments:
+    B  = batch size
+    T  = tokens (sequence length, <= block_size)
+    C  = embedding size (n_embd)
+    H  = number of heads (n_head)
+    D  = head size (C // H)
+    V  = vocabulary size
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+# --------------------------------------------------------------------------- #
+# Tokenizer
+# --------------------------------------------------------------------------- #
+class CharTokenizer:
+    """Character-level tokenizer: every distinct character is one token."""
+
+    def __init__(self, chars: list[str]):
+        self.chars = list(chars)
+        self.stoi = {ch: i for i, ch in enumerate(self.chars)}
+        self.itos = {i: ch for i, ch in enumerate(self.chars)}
+
+    @classmethod
+    def from_text(cls, text: str) -> "CharTokenizer":
+        return cls(sorted(set(text)))
+
+    @property
+    def vocab_size(self) -> int:
+        return len(self.chars)
+
+    def encode(self, text: str) -> list[int]:
+        return [self.stoi[ch] for ch in text]
+
+    def decode(self, ids) -> str:
+        return "".join(self.itos[int(i)] for i in ids)
+
+
+# --------------------------------------------------------------------------- #
+# Config
+# --------------------------------------------------------------------------- #
+@dataclass
+class TinyGPTConfig:
+    vocab_size: int = 65
+    block_size: int = 128  # context length: max tokens the model can see
+    n_layer: int = 4
+    n_head: int = 4
+    n_embd: int = 128
+    dropout: float = 0.1
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# --------------------------------------------------------------------------- #
+# Model pieces
+# --------------------------------------------------------------------------- #
+class CausalSelfAttention(nn.Module):
+    """Multi-head causal self-attention, written out step by step."""
+
+    def __init__(self, config: TinyGPTConfig):
+        super().__init__()
+        assert config.n_embd % config.n_head == 0, "n_embd must be divisible by n_head"
+        self.n_head = config.n_head
+        self.head_size = config.n_embd // config.n_head
+
+        # Separate projections so Q, K and V are easy to see (and, in Phase 2, to cache).
+        self.query = nn.Linear(config.n_embd, config.n_embd)
+        self.key = nn.Linear(config.n_embd, config.n_embd)
+        self.value = nn.Linear(config.n_embd, config.n_embd)
+        self.proj = nn.Linear(config.n_embd, config.n_embd)  # mixes heads back together
+
+        self.attn_dropout = nn.Dropout(config.dropout)
+        self.resid_dropout = nn.Dropout(config.dropout)
+
+        # Lower-triangular mask: position t may only look at positions <= t.
+        # (block_size, block_size); a buffer, so it moves with .to(device) but isn't trained.
+        mask = torch.tril(torch.ones(config.block_size, config.block_size, dtype=torch.bool))
+        self.register_buffer("causal_mask", mask, persistent=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, T, C = x.shape  # x: (B, T, C)
+        H, D = self.n_head, self.head_size
+
+        # 1. Project every token to a query, key and value vector.
+        q = self.query(x)  # (B, T, C)
+        k = self.key(x)  # (B, T, C)
+        v = self.value(x)  # (B, T, C)
+
+        # 2. Split C into H heads of size D, and move heads next to batch
+        #    so each head does its own attention independently.
+        q = q.view(B, T, H, D).transpose(1, 2)  # (B, H, T, D)
+        k = k.view(B, T, H, D).transpose(1, 2)  # (B, H, T, D)
+        v = v.view(B, T, H, D).transpose(1, 2)  # (B, H, T, D)
+
+        # 3. Attention scores: how much each query token matches each key token.
+        #    Divide by sqrt(D) so the scores don't grow with head size and
+        #    push softmax into a near one-hot (vanishing-gradient) regime.
+        scores = q @ k.transpose(-2, -1)  # (B, H, T, D) @ (B, H, D, T) -> (B, H, T, T)
+        scores = scores / math.sqrt(D)  # (B, H, T, T)
+
+        # 4. Causal mask: a token must not see the future. Setting future
+        #    scores to -inf makes their softmax weight exactly 0.
+        mask = self.causal_mask[:T, :T]  # (T, T)
+        scores = scores.masked_fill(~mask, float("-inf"))  # (B, H, T, T)
+
+        # 5. Softmax over the key axis: each row becomes weights that sum to 1.
+        weights = F.softmax(scores, dim=-1)  # (B, H, T, T)
+        weights = self.attn_dropout(weights)
+
+        # 6. Weighted sum of value vectors.
+        out = weights @ v  # (B, H, T, T) @ (B, H, T, D) -> (B, H, T, D)
+
+        # 7. Glue the heads back together and project.
+        out = out.transpose(1, 2).contiguous().view(B, T, C)  # (B, T, H, D) -> (B, T, C)
+        out = self.resid_dropout(self.proj(out))  # (B, T, C)
+        return out
+
+
+class MLP(nn.Module):
+    """Position-wise feed-forward network: expand 4x, GELU, project back."""
+
+    def __init__(self, config: TinyGPTConfig):
+        super().__init__()
+        self.fc = nn.Linear(config.n_embd, 4 * config.n_embd)
+        self.proj = nn.Linear(4 * config.n_embd, config.n_embd)
+        self.dropout = nn.Dropout(config.dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.fc(x)  # (B, T, 4C)
+        x = F.gelu(x)  # (B, T, 4C)
+        x = self.proj(x)  # (B, T, C)
+        return self.dropout(x)
+
+
+class Block(nn.Module):
+    """Pre-LayerNorm transformer block: x + attn(ln(x)), then x + mlp(ln(x))."""
+
+    def __init__(self, config: TinyGPTConfig):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(config.n_embd)
+        self.attn = CausalSelfAttention(config)
+        self.ln2 = nn.LayerNorm(config.n_embd)
+        self.mlp = MLP(config)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn(self.ln1(x))  # (B, T, C)  tokens talk to each other
+        x = x + self.mlp(self.ln2(x))  # (B, T, C)  each token thinks on its own
+        return x
+
+
+class TinyGPT(nn.Module):
+    """Decoder-only transformer: embeddings -> N blocks -> LayerNorm -> vocab logits."""
+
+    def __init__(self, config: TinyGPTConfig):
+        super().__init__()
+        self.config = config
+        self.tok_emb = nn.Embedding(config.vocab_size, config.n_embd)  # token id -> vector
+        self.pos_emb = nn.Embedding(config.block_size, config.n_embd)  # position -> vector
+        self.drop = nn.Dropout(config.dropout)
+        self.blocks = nn.ModuleList([Block(config) for _ in range(config.n_layer)])
+        self.ln_f = nn.LayerNorm(config.n_embd)
+        self.head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
+        self.apply(self._init_weights)
+
+    @staticmethod
+    def _init_weights(module: nn.Module) -> None:
+        if isinstance(module, nn.Linear):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.Embedding):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+
+    def num_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+    def forward(
+        self, idx: torch.Tensor, targets: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        B, T = idx.shape  # idx: (B, T) token ids
+        assert T <= self.config.block_size, f"sequence length {T} > block_size {self.config.block_size}"
+
+        pos = torch.arange(T, device=idx.device)  # (T,)
+        x = self.tok_emb(idx) + self.pos_emb(pos)  # (B, T, C) + (T, C) -> (B, T, C)
+        x = self.drop(x)
+        for block in self.blocks:
+            x = block(x)  # (B, T, C)
+        x = self.ln_f(x)  # (B, T, C)
+        logits = self.head(x)  # (B, T, V)
+
+        loss = None
+        if targets is not None:
+            # Cross-entropy wants (N, V) logits and (N,) targets.
+            loss = F.cross_entropy(logits.view(B * T, -1), targets.view(B * T))
+        return logits, loss
+
+
+# --------------------------------------------------------------------------- #
+# Generation (no cache on purpose: Phase 2 baseline)
+# --------------------------------------------------------------------------- #
+@torch.no_grad()
+def generate(
+    model: TinyGPT,
+    idx: torch.Tensor,
+    max_new_tokens: int,
+    temperature: float = 1.0,
+    top_k: int | None = None,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Sample `max_new_tokens` tokens after `idx`, one at a time.
+
+    Every step re-runs the full forward pass over the whole (cropped) sequence
+    and throws away all keys and values afterwards. That is O(T^2) work per
+    token, and exactly the waste a KV cache removes in Phase 2.
+
+    temperature=0 means greedy decoding (argmax). Pass a seeded `generator`
+    (on the same device as `idx`) for repeatable sampling.
+    """
+    was_training = model.training
+    model.eval()
+    block_size = model.config.block_size
+    for _ in range(max_new_tokens):
+        idx_cond = idx[:, -block_size:]  # (B, T<=block_size): model can't see more than this
+        logits, _ = model(idx_cond)  # (B, T, V): recomputed from scratch every step
+        logits = logits[:, -1, :]  # (B, V): only the last position predicts the next token
+        if temperature == 0:
+            next_id = logits.argmax(dim=-1, keepdim=True)  # (B, 1)
+        else:
+            logits = logits / temperature
+            if top_k is not None:
+                kth = torch.topk(logits, min(top_k, logits.size(-1))).values[:, [-1]]  # (B, 1)
+                logits = logits.masked_fill(logits < kth, float("-inf"))
+            probs = F.softmax(logits, dim=-1)  # (B, V)
+            next_id = torch.multinomial(probs, num_samples=1, generator=generator)  # (B, 1)
+        idx = torch.cat([idx, next_id], dim=1)  # (B, T+1)
+    model.train(was_training)
+    return idx
