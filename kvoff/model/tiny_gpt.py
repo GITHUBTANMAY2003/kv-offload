@@ -7,6 +7,9 @@ step. That slow version is the correctness and speed baseline for Phase 2.
 Phase 2 adds an optional KVCache to the forward pass and `generate_cached`,
 which prefills the prompt once and then feeds only the newest token.
 
+Phase 3 adds PagedKVCache (fixed-size blocks in a shared pool, addressed by
+sequence id) and `generate_paged`.
+
 Shape legend used in the comments:
     B  = batch size
     T  = tokens (sequence length, <= block_size)
@@ -26,6 +29,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from kvoff.cache.naive import KVCache
+from kvoff.cache.paged import PagedKVCache
 
 
 # --------------------------------------------------------------------------- #
@@ -99,14 +103,16 @@ class CausalSelfAttention(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        cache: KVCache | None = None,
+        cache: KVCache | PagedKVCache | None = None,
         layer_idx: int = 0,
         start_pos: int = 0,
+        seq_id: int | None = None,
     ) -> torch.Tensor:
         """x holds T new tokens at positions start_pos .. start_pos+T-1.
 
         Without a cache, x is the whole sequence (start_pos must be 0).
         With a cache, x is only the new tokens; earlier K/V come from the cache.
+        A PagedKVCache also needs the sequence id (and batch size 1).
         """
         B, T, C = x.shape  # x: (B, T, C)
         H, D = self.n_head, self.head_size
@@ -127,8 +133,13 @@ class CausalSelfAttention(nn.Module):
         # 2b. KV cache (Phase 2): append this step's K and V to everything seen
         #     so far, and attend over all of it. Tk = number of keys = start_pos + T.
         #     Without a cache, Tk = T and this is exactly the Phase 1 path.
-        if cache is not None:
+        if isinstance(cache, PagedKVCache):
+            if seq_id is None:
+                raise ValueError("a PagedKVCache needs seq_id")
+            k, v = cache.update(seq_id, layer_idx, k, v)  # (1, H, Tk, D) each, gathered from blocks
+        elif cache is not None:
             k, v = cache.update(layer_idx, k, v)  # (B, H, Tk, D) each
+        if cache is not None:
             if k.shape[2] != start_pos + T:
                 raise ValueError(f"cache holds {k.shape[2] - T} tokens before this step but start_pos={start_pos}")
         Tk = k.shape[2]
@@ -188,11 +199,12 @@ class Block(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        cache: KVCache | None = None,
+        cache: KVCache | PagedKVCache | None = None,
         layer_idx: int = 0,
         start_pos: int = 0,
+        seq_id: int | None = None,
     ) -> torch.Tensor:
-        x = x + self.attn(self.ln1(x), cache, layer_idx, start_pos)  # (B, T, C)  tokens talk to each other
+        x = x + self.attn(self.ln1(x), cache, layer_idx, start_pos, seq_id)  # (B, T, C)  tokens talk to each other
         x = x + self.mlp(self.ln2(x))  # (B, T, C)  each token thinks on its own
         return x
 
@@ -227,12 +239,14 @@ class TinyGPT(nn.Module):
         self,
         idx: torch.Tensor,
         targets: torch.Tensor | None = None,
-        cache: KVCache | None = None,
+        cache: KVCache | PagedKVCache | None = None,
         start_pos: int = 0,
+        seq_id: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """idx holds T tokens at positions start_pos .. start_pos+T-1.
 
         With a cache, pass only the new tokens and the position of the first one.
+        With a PagedKVCache, also pass the sequence id.
         """
         B, T = idx.shape  # idx: (B, T) token ids
         if start_pos + T > self.config.block_size:
@@ -245,7 +259,7 @@ class TinyGPT(nn.Module):
         x = self.tok_emb(idx) + self.pos_emb(pos)  # (B, T, C) + (T, C) -> (B, T, C)
         x = self.drop(x)
         for i, block in enumerate(self.blocks):
-            x = block(x, cache, i, start_pos)  # (B, T, C)
+            x = block(x, cache, i, start_pos, seq_id)  # (B, T, C)
         x = self.ln_f(x)  # (B, T, C)
         logits = self.head(x)  # (B, T, V)
 
@@ -369,4 +383,74 @@ def generate_cached(
         idx = torch.cat([idx, next_id], dim=1)  # (B, T+1)
 
     model.train(was_training)
+    return idx
+
+
+# --------------------------------------------------------------------------- #
+# Generation with a paged KV cache (Phase 3)
+# --------------------------------------------------------------------------- #
+@torch.no_grad()
+def generate_paged(
+    model: TinyGPT,
+    idx: torch.Tensor,
+    max_new_tokens: int,
+    temperature: float = 1.0,
+    top_k: int | None = None,
+    generator: torch.Generator | None = None,
+    cache: PagedKVCache | None = None,
+    seq_id: int | None = None,
+    keep_sequence: bool = False,
+    block_size: int = 16,
+) -> torch.Tensor:
+    """Like `generate_cached`, but K/V live in fixed-size blocks of a PagedKVCache.
+
+    Prefill the prompt in one pass, then decode one token at a time.
+
+    cache:         an existing pool to share with other sequences. If None, a
+                   pool just big enough for this sequence is created.
+    seq_id:        id to register the sequence under (auto-assigned if None).
+    keep_sequence: if False (default), the sequence's blocks go back to the
+                   free list at the end (also if an error such as OutOfBlocks
+                   interrupts generation).
+
+    Takes a single sequence (batch size 1). Raises ValueError past block_size,
+    for the same reason as generate_cached.
+    """
+    B, T_prompt = idx.shape
+    if B != 1:
+        raise ValueError(f"generate_paged takes one sequence (batch size 1), got {B}")
+    max_positions = model.config.block_size
+    if T_prompt + max_new_tokens > max_positions:
+        raise ValueError(
+            f"prompt ({T_prompt}) + max_new_tokens ({max_new_tokens}) = {T_prompt + max_new_tokens} "
+            f"exceeds block_size ({max_positions}). The model has only {max_positions} position embeddings, "
+            "and a cached generator cannot crop old tokens without invalidating the cached keys and values."
+        )
+    if max_new_tokens <= 0:
+        return idx
+
+    if cache is None:
+        n_blocks = -(-(T_prompt + max_new_tokens) // block_size)  # ceil
+        param = next(model.parameters())
+        cache = PagedKVCache(model.config, n_blocks, block_size, device=idx.device, dtype=param.dtype)
+    seq_id = cache.add_sequence(seq_id)
+
+    was_training = model.training
+    model.eval()
+    try:
+        # Prefill: whole prompt, positions 0 .. T_prompt-1.
+        logits, _ = model(idx, cache=cache, start_pos=0, seq_id=seq_id)  # (1, T_prompt, V)
+        next_id = _sample_next(logits[:, -1, :], temperature, top_k, generator)  # (1, 1)
+        idx = torch.cat([idx, next_id], dim=1)
+
+        # Decode: one token per step at its absolute position.
+        for _ in range(max_new_tokens - 1):
+            pos = cache.seq_len(seq_id)
+            logits, _ = model(next_id, cache=cache, start_pos=pos, seq_id=seq_id)  # (1, 1, V)
+            next_id = _sample_next(logits[:, -1, :], temperature, top_k, generator)
+            idx = torch.cat([idx, next_id], dim=1)
+    finally:
+        if not keep_sequence:
+            cache.free_sequence(seq_id)
+        model.train(was_training)
     return idx
