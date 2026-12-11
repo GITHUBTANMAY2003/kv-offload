@@ -1,0 +1,7 @@
+device,total_len,prompt_len,new_tokens,uncached_ms_per_tok,cached_ms_per_tok,speedup,cache_tokens,cache_kib,outputs_match
+cpu,32,7,25,0.8204,0.5398,1.5199,31,124.0000,True
+cpu,64,7,57,0.9454,0.4863,1.9441,63,252.0000,True
+cpu,128,7,121,1.3080,0.4919,2.6591,127,508.0000,True
+mps,32,7,25,3.6688,4.0980,0.8953,31,124.0000,True
+mps,64,7,57,3.1975,2.7664,1.1559,63,252.0000,True
+mps,128,7,121,3.0855,2.9266,1.0543,127,508.0000,True
