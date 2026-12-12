@@ -1,0 +1,15 @@
+# Phase 4: three-tier KV block manager (kvoff/manager.py).
+# One block = K and V of every layer for `block_size` tokens.
+# With the trained tiny GPT (4 layers, 128-dim, float32) a block is 64 KiB,
+# and the full 128-token context is 8 blocks.
+
+block_size: 16          # tokens per block (same as the Phase 3 paged cache)
+
+tiers:
+  gpu_blocks: 3         # GPU (MPS / CUDA / CPU fallback) budget
+  cpu_blocks: 3         # host RAM (pinned only when CUDA is available)
+  ssd_blocks: 8         # slots in the preallocated SSD scratch file
+
+policy: lru             # lru | h2o (attention score, keeps block 0 on the GPU as attention sink)
+
+scratch_dir: scratch/kv_ssd   # gitignored; the SSD file is deleted on close

@@ -226,3 +226,6 @@ __marimo__/
 data/
 checkpoints/
 .DS_Store
+
+# kv-offload: SSD tier scratch files
+scratch/

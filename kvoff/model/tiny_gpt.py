@@ -10,6 +10,10 @@ which prefills the prompt once and then feeds only the newest token.
 Phase 3 adds PagedKVCache (fixed-size blocks in a shared pool, addressed by
 sequence id) and `generate_paged`.
 
+Phase 4 adds BlockManager (blocks spread over GPU / CPU / SSD tiers), which
+plugs in exactly like PagedKVCache, and `generate_offloaded`. If the manager's
+eviction policy asks for attention scores, attention reports its weights.
+
 Shape legend used in the comments:
     B  = batch size
     T  = tokens (sequence length, <= block_size)
@@ -30,6 +34,7 @@ import torch.nn.functional as F
 
 from kvoff.cache.naive import KVCache
 from kvoff.cache.paged import PagedKVCache
+from kvoff.manager import BlockManager
 
 
 # --------------------------------------------------------------------------- #
@@ -103,7 +108,7 @@ class CausalSelfAttention(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        cache: KVCache | PagedKVCache | None = None,
+        cache: KVCache | PagedKVCache | BlockManager | None = None,
         layer_idx: int = 0,
         start_pos: int = 0,
         seq_id: int | None = None,
@@ -112,7 +117,7 @@ class CausalSelfAttention(nn.Module):
 
         Without a cache, x is the whole sequence (start_pos must be 0).
         With a cache, x is only the new tokens; earlier K/V come from the cache.
-        A PagedKVCache also needs the sequence id (and batch size 1).
+        A PagedKVCache or BlockManager also needs the sequence id (and batch size 1).
         """
         B, T, C = x.shape  # x: (B, T, C)
         H, D = self.n_head, self.head_size
@@ -133,9 +138,9 @@ class CausalSelfAttention(nn.Module):
         # 2b. KV cache (Phase 2): append this step's K and V to everything seen
         #     so far, and attend over all of it. Tk = number of keys = start_pos + T.
         #     Without a cache, Tk = T and this is exactly the Phase 1 path.
-        if isinstance(cache, PagedKVCache):
+        if isinstance(cache, (PagedKVCache, BlockManager)):
             if seq_id is None:
-                raise ValueError("a PagedKVCache needs seq_id")
+                raise ValueError(f"a {type(cache).__name__} needs seq_id")
             k, v = cache.update(seq_id, layer_idx, k, v)  # (1, H, Tk, D) each, gathered from blocks
         elif cache is not None:
             k, v = cache.update(layer_idx, k, v)  # (B, H, Tk, D) each
@@ -159,6 +164,8 @@ class CausalSelfAttention(nn.Module):
 
         # 5. Softmax over the key axis: each row becomes weights that sum to 1.
         weights = F.softmax(scores, dim=-1)  # (B, H, T, Tk)
+        if isinstance(cache, BlockManager) and cache.wants_attention_scores:
+            cache.report_attention(seq_id, layer_idx, weights)  # per-block weight, for the H2O policy
         weights = self.attn_dropout(weights)
 
         # 6. Weighted sum of value vectors.
@@ -199,7 +206,7 @@ class Block(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        cache: KVCache | PagedKVCache | None = None,
+        cache: KVCache | PagedKVCache | BlockManager | None = None,
         layer_idx: int = 0,
         start_pos: int = 0,
         seq_id: int | None = None,
@@ -239,14 +246,14 @@ class TinyGPT(nn.Module):
         self,
         idx: torch.Tensor,
         targets: torch.Tensor | None = None,
-        cache: KVCache | PagedKVCache | None = None,
+        cache: KVCache | PagedKVCache | BlockManager | None = None,
         start_pos: int = 0,
         seq_id: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """idx holds T tokens at positions start_pos .. start_pos+T-1.
 
         With a cache, pass only the new tokens and the position of the first one.
-        With a PagedKVCache, also pass the sequence id.
+        With a PagedKVCache or BlockManager, also pass the sequence id.
         """
         B, T = idx.shape  # idx: (B, T) token ids
         if start_pos + T > self.config.block_size:
@@ -452,5 +459,69 @@ def generate_paged(
     finally:
         if not keep_sequence:
             cache.free_sequence(seq_id)
+        model.train(was_training)
+    return idx
+
+
+# --------------------------------------------------------------------------- #
+# Generation with a three-tier offloaded KV cache (Phase 4)
+# --------------------------------------------------------------------------- #
+@torch.no_grad()
+def generate_offloaded(
+    model: TinyGPT,
+    idx: torch.Tensor,
+    max_new_tokens: int,
+    temperature: float = 1.0,
+    top_k: int | None = None,
+    generator: torch.Generator | None = None,
+    *,
+    manager: BlockManager,
+    seq_id: int | None = None,
+    keep_sequence: bool = False,
+) -> torch.Tensor:
+    """Like `generate_paged`, but K/V blocks live in a BlockManager's GPU / CPU / SSD tiers.
+
+    The prompt is prefilled one block (manager.block_size tokens) at a time,
+    so every write lands in the sequence's newest block, which is on the GPU.
+    That keeps prefill working when the prompt is longer than the GPU budget.
+    Then decode one token per step, as before.
+
+    manager:       the tiers to use (e.g. BlockManager.from_config(...)); may be
+                   shared by several sequences.
+    keep_sequence: if False (default), the sequence's blocks are released in
+                   every tier at the end, also if an error interrupts generation.
+    """
+    B, T_prompt = idx.shape
+    if B != 1:
+        raise ValueError(f"generate_offloaded takes one sequence (batch size 1), got {B}")
+    max_positions = model.config.block_size
+    if T_prompt + max_new_tokens > max_positions:
+        raise ValueError(
+            f"prompt ({T_prompt}) + max_new_tokens ({max_new_tokens}) = {T_prompt + max_new_tokens} "
+            f"exceeds block_size ({max_positions}). The model has only {max_positions} position embeddings, "
+            "and a cached generator cannot crop old tokens without invalidating the cached keys and values."
+        )
+    if max_new_tokens <= 0:
+        return idx
+
+    seq_id = manager.add_sequence(seq_id)
+    was_training = model.training
+    model.eval()
+    try:
+        # Chunked prefill: block-aligned chunks, so each chunk fills exactly one (new, newest) block.
+        bs = manager.block_size
+        for s in range(0, T_prompt, bs):
+            logits, _ = model(idx[:, s : s + bs], cache=manager, start_pos=s, seq_id=seq_id)  # (1, <=bs, V)
+        next_id = _sample_next(logits[:, -1, :], temperature, top_k, generator)  # (1, 1)
+        idx = torch.cat([idx, next_id], dim=1)
+
+        for _ in range(max_new_tokens - 1):
+            pos = manager.seq_len(seq_id)
+            logits, _ = model(next_id, cache=manager, start_pos=pos, seq_id=seq_id)  # (1, 1, V)
+            next_id = _sample_next(logits[:, -1, :], temperature, top_k, generator)
+            idx = torch.cat([idx, next_id], dim=1)
+    finally:
+        if not keep_sequence:
+            manager.free_sequence(seq_id)
         model.train(was_training)
     return idx
