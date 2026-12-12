@@ -225,3 +225,4 @@ __marimo__/
 # kv-offload: downloaded datasets and trained checkpoints
 data/
 checkpoints/
+.DS_Store
