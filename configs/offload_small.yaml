@@ -13,3 +13,5 @@ tiers:
 policy: lru             # lru | h2o (attention score, keeps block 0 on the GPU as attention sink)
 
 scratch_dir: scratch/kv_ssd   # gitignored; the SSD file is deleted on close
+
+prefetch: false         # Phase 5: background worker stages the next layer's non-GPU blocks

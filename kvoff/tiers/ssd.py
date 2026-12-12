@@ -22,6 +22,13 @@ SSD numbers honest the tier tries, in order:
 * else:   nothing; reads may be served from RAM.
 
 `cache_bypass` says which one is active. The benchmark prints it.
+
+Threads (Phase 5)
+-----------------
+read() and write() share one I/O buffer and are for the main thread. The
+prefetch worker calls read_layer() with its own buffer from make_io_buffer(),
+so the two never touch the same memory. Positional reads on one descriptor
+are safe from several threads.
 """
 
 from __future__ import annotations
@@ -122,6 +129,38 @@ class SSDTier(BlockTier):
             os.posix_fadvise(self.fd, off, self.slot_bytes, os.POSIX_FADV_DONTNEED)
         raw = torch.frombuffer(self._buf, dtype=torch.uint8, count=self.bytes_per_block)
         return raw.view(self.dtype).view(self.block_shape)
+
+    @property
+    def layer_bytes(self) -> int:
+        """Bytes of one layer of one block: the (2, H, BS, D) slice at index l of the (L, ...) layout."""
+        return self.bytes_per_block // self.block_shape[0]
+
+    def make_io_buffer(self) -> mmap.mmap:
+        """A page-aligned buffer big enough for one slot, for a thread other than the main one."""
+        return mmap.mmap(-1, max(self.slot_bytes, _ALIGN))
+
+    def read_layer(self, slot: int, layer: int, buf: mmap.mmap) -> torch.Tensor:
+        """Read one layer of a block into `buf` (from make_io_buffer); returns a CPU view (2, H, BS, D) of it.
+
+        If a layer's bytes are a multiple of 4 KiB only that layer is read (the slices are contiguous
+        in the slot); otherwise the whole slot is read and sliced, to keep the I/O aligned.
+        """
+        lb = self.layer_bytes
+        view = memoryview(buf)
+        try:
+            if lb % _ALIGN == 0:
+                off, n_want, start = slot * self.slot_bytes + layer * lb, lb, 0
+            else:
+                off, n_want, start = slot * self.slot_bytes, self.slot_bytes, layer * lb
+            n = os.preadv(self.fd, [view[:n_want]], off)
+            if n != n_want:
+                raise OSError(f"short read from SSD slot {slot}: {n} of {n_want} bytes")
+            if self._fadvise:
+                os.posix_fadvise(self.fd, off, n_want, os.POSIX_FADV_DONTNEED)
+        finally:
+            view.release()
+        raw = torch.frombuffer(buf, dtype=torch.uint8, count=lb, offset=start)
+        return raw.view(self.dtype).view(self.block_shape[1:])
 
     def reserved_bytes(self) -> int:
         return self.capacity * self.slot_bytes

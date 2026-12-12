@@ -478,6 +478,7 @@ def generate_offloaded(
     manager: BlockManager,
     seq_id: int | None = None,
     keep_sequence: bool = False,
+    prefetch: bool | None = None,
 ) -> torch.Tensor:
     """Like `generate_paged`, but K/V blocks live in a BlockManager's GPU / CPU / SSD tiers.
 
@@ -490,6 +491,9 @@ def generate_offloaded(
                    shared by several sequences.
     keep_sequence: if False (default), the sequence's blocks are released in
                    every tier at the end, also if an error interrupts generation.
+    prefetch:      True / False turns the manager's background prefetcher (Phase 5)
+                   on or off for this call and restores the previous setting after;
+                   None (default) keeps the manager's setting.
     """
     B, T_prompt = idx.shape
     if B != 1:
@@ -504,6 +508,10 @@ def generate_offloaded(
     if max_new_tokens <= 0:
         return idx
 
+    restore_prefetch = None
+    if prefetch is not None and prefetch != manager.prefetch:
+        restore_prefetch = manager.prefetch
+        manager.set_prefetch(prefetch)
     seq_id = manager.add_sequence(seq_id)
     was_training = model.training
     model.eval()
@@ -521,7 +529,11 @@ def generate_offloaded(
             next_id = _sample_next(logits[:, -1, :], temperature, top_k, generator)
             idx = torch.cat([idx, next_id], dim=1)
     finally:
-        if not keep_sequence:
-            manager.free_sequence(seq_id)
-        model.train(was_training)
+        try:
+            if not keep_sequence:
+                manager.free_sequence(seq_id)
+        finally:
+            model.train(was_training)
+            if restore_prefetch is not None:
+                manager.set_prefetch(restore_prefetch)
     return idx

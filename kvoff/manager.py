@@ -27,9 +27,19 @@ Reads (attention)
     is read straight from its tier into attention's working buffer without
     taking a GPU slot: still a miss, still a transfer, counted as a "bypass".
 
-Everything is synchronous for now; stall time is the wall time spent in moves
-(with device syncs, so queued GPU work is not billed to them). Phase 5 adds
-background prefetch.
+Without prefetch everything is synchronous; stall time is the wall time spent
+in moves (with device syncs, so queued GPU work is not billed to them).
+
+Prefetch (Phase 5, `prefetch=True`)
+    A background worker (kvoff/prefetch.py) stages the next layer's slice of
+    every non-GPU block while the current layer computes; attention uses the
+    staged copy when it is there and falls back to the synchronous path above
+    when it is not. Blocks whose copy is in flight are pinned against moves, and
+    every placement carries a generation number so a copy of a block that has
+    changed since is never used: every block carries a data version that is new
+    for each block and bumped on every write (moves keep it, because moving
+    does not change the bytes). With prefetch off, the manager behaves exactly
+    as in Phase 4.
 
 The manager plugs into TinyGPT like PagedKVCache: `update(seq_id, layer, k, v)`
 writes the new K/V and returns the layer's full K/V in token order. The
@@ -41,6 +51,7 @@ kernel would read the blocks one at a time instead.
 from __future__ import annotations
 
 import os
+import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -49,6 +60,7 @@ from pathlib import Path
 import torch
 
 from kvoff.policies import BlockKey, EvictionPolicy, make_policy
+from kvoff.prefetch import Prefetcher
 from kvoff.tiers import BlockTier
 from kvoff.tiers.cpu import CPUTier
 from kvoff.tiers.gpu import GPUTier
@@ -65,6 +77,7 @@ class OffloadError(RuntimeError):
 class BlockLoc:
     tier: str
     slot: int
+    version: int = 0  # data version: new for every block, bumped on every write, kept when the block moves
 
 
 @dataclass
@@ -91,7 +104,16 @@ class OffloadStats:
     bypass_bytes: int = 0
     moved_blocks: dict = field(default_factory=lambda: defaultdict(int))  # "gpu->cpu" -> blocks
     moved_bytes: dict = field(default_factory=lambda: defaultdict(int))  # "gpu->cpu" -> bytes
-    stall_s: float = 0.0  # wall time decoding waited on moves and bypass reads
+    stall_s: float = 0.0  # wall time decoding waited on synchronous moves and bypass reads (fallback path)
+    # Prefetch (Phase 5); all zero with prefetch off.
+    prefetch_issued: int = 0  # slices queued for the worker
+    prefetch_hits: int = 0  # ready when attention asked
+    prefetch_late: int = 0  # still queued or in flight: attention waited for it
+    prefetch_wasted: int = 0  # never used (skipped, stale, or not needed after all)
+    prefetch_stale: int = 0  # discarded because the block moved after it was copied (also in wasted)
+    fallbacks: int = 0  # non-GPU reads served by the synchronous path while prefetch was on
+    stall_prefetch_ready_s: float = 0.0  # time spent taking ready entries
+    stall_prefetch_late_s: float = 0.0  # time spent waiting for late entries
     peak_used: dict = field(default_factory=lambda: {t: 0 for t in TIERS})  # most blocks held at once
 
     @property
@@ -106,6 +128,10 @@ class OffloadStats:
     def hit_rate(self) -> float:
         return self.hits / self.reads if self.reads else 1.0
 
+    @property
+    def total_stall_s(self) -> float:
+        return self.stall_s + self.stall_prefetch_ready_s + self.stall_prefetch_late_s
+
     def as_dict(self) -> dict:
         d = {
             "reads": self.reads,
@@ -116,6 +142,15 @@ class OffloadStats:
             "bypass_reads": self.bypass_reads,
             "bypass_bytes": self.bypass_bytes,
             "stall_s": self.stall_s,
+            "total_stall_s": self.total_stall_s,
+            "stall_prefetch_ready_s": self.stall_prefetch_ready_s,
+            "stall_prefetch_late_s": self.stall_prefetch_late_s,
+            "prefetch_issued": self.prefetch_issued,
+            "prefetch_hits": self.prefetch_hits,
+            "prefetch_late": self.prefetch_late,
+            "prefetch_wasted": self.prefetch_wasted,
+            "prefetch_stale": self.prefetch_stale,
+            "fallbacks": self.fallbacks,
         }
         for src in TIERS:
             for dst in TIERS:
@@ -142,6 +177,8 @@ class BlockManager:
         device: torch.device | str = "cpu",
         dtype: torch.dtype = torch.float32,
         scratch_dir: str | os.PathLike = "scratch/kv_ssd",
+        prefetch: bool = False,
+        staging_slots: int | None = None,
     ):
         if gpu_blocks < 1:
             raise ValueError("the GPU tier needs at least 1 block: the newest block is always written there")
@@ -170,6 +207,18 @@ class BlockManager:
         self._next_id = 0
         self.stats = OffloadStats(self.bytes_per_block)
 
+        # Phase 5. The lock guards block tables, owner maps and free lists against the prefetch worker,
+        # which takes it only to look a block up and pin it. _inflight: key -> copies in flight (pinned).
+        self._lock = threading.RLock()
+        self._inflight: dict[BlockKey, int] = {}
+        self._gen = 0
+        # Staging: one layer slice per slot. Default: every block that can live off the GPU, twice
+        # (the layer being read and the next layer being filled).
+        self.staging_slots = 2 * (cpu_blocks + ssd_blocks) if staging_slots is None else staging_slots
+        self.prefetcher: Prefetcher | None = None
+        self._closed = False
+        self.set_prefetch(prefetch)
+
     @classmethod
     def from_config(cls, cfg: dict | str | os.PathLike, model_config, device="cpu", dtype=torch.float32,
                     **overrides) -> "BlockManager":
@@ -186,6 +235,7 @@ class BlockManager:
             block_size=cfg.get("block_size", 16),
             policy=cfg.get("policy", "lru"),
             scratch_dir=cfg.get("scratch_dir", "scratch/kv_ssd"),
+            prefetch=cfg.get("prefetch", False),
         )
         kwargs.update(overrides)
         return cls(model_config, device=device, dtype=dtype, **kwargs)
@@ -205,13 +255,16 @@ class BlockManager:
 
     def free_sequence(self, seq_id: int) -> None:
         """Forget a sequence and release its blocks in every tier."""
-        seq = self.seqs.pop(seq_id)
-        for j, loc in enumerate(seq.table):
-            if loc is None:
-                continue
-            self.tiers[loc.tier].free(loc.slot)
-            del self.owner[loc.tier][loc.slot]
-            self.policy.on_free((seq_id, j))
+        if self.prefetcher is not None:
+            self.prefetcher.cancel_sequence(seq_id)  # no copy may still be reading its slots
+        with self._lock:
+            seq = self.seqs.pop(seq_id)
+            for j, loc in enumerate(seq.table):
+                if loc is None:
+                    continue
+                self.tiers[loc.tier].free(loc.slot)
+                del self.owner[loc.tier][loc.slot]
+                self.policy.on_free((seq_id, j))
 
     def seq_len(self, seq_id: int) -> int:
         return self.seqs[seq_id].length
@@ -223,9 +276,32 @@ class BlockManager:
         self.stats = OffloadStats(self.bytes_per_block)
         self._update_peaks()
 
+    def set_prefetch(self, on: bool) -> None:
+        """Turn the background prefetcher on (starts the worker thread) or off (stops and joins it)."""
+        if on and self.prefetcher is None:
+            if self._closed:
+                raise RuntimeError("the manager is closed")
+            self.prefetcher = Prefetcher(self, self.staging_slots)
+        elif not on and self.prefetcher is not None:
+            pf, self.prefetcher = self.prefetcher, None
+            pf.close()
+
+    @property
+    def prefetch(self) -> bool:
+        return self.prefetcher is not None
+
+    @property
+    def staging_bytes(self) -> int:
+        """GPU memory used by the prefetch staging buffers (0 with prefetch off)."""
+        return self.prefetcher.staging_bytes if self.prefetcher is not None else 0
+
     def close(self) -> None:
-        """Delete the SSD scratch file."""
-        self.ssd.close()
+        """Stop the prefetch worker (if any) and delete the SSD scratch file."""
+        try:
+            self.set_prefetch(False)
+        finally:
+            self._closed = True
+            self.ssd.close()
 
     def __enter__(self):
         return self
@@ -236,6 +312,20 @@ class BlockManager:
     # ------------------------------------------------------------------ #
     # Placement
     # ------------------------------------------------------------------ #
+    def _next_gen(self) -> int:
+        self._gen += 1
+        return self._gen
+
+    def _pin(self, key: BlockKey) -> None:
+        self._inflight[key] = self._inflight.get(key, 0) + 1
+
+    def _unpin(self, key: BlockKey) -> None:
+        n = self._inflight.get(key, 0) - 1
+        if n > 0:
+            self._inflight[key] = n
+        else:
+            self._inflight.pop(key, None)
+
     def _protected(self) -> set[BlockKey]:
         """Blocks that must stay where they are: every sequence's newest block."""
         return {(sid, len(s.table) - 1) for sid, s in self.seqs.items() if s.table}
@@ -255,7 +345,7 @@ class BlockManager:
             return True
         if self.tiers[tier].capacity == 0:
             return False
-        candidates = [k for k in self.owner[tier].values() if k not in exclude]
+        candidates = [k for k in self.owner[tier].values() if k not in exclude and k not in self._inflight]
         victim = self.policy.choose_victim(candidates, tier)
         if victim is None:
             return False
@@ -283,8 +373,10 @@ class BlockManager:
         pair = f"{loc.tier}->{dst}"
         self.stats.moved_blocks[pair] += 1
         self.stats.moved_bytes[pair] += self.bytes_per_block
-        self.seqs[seq_id].table[j] = BlockLoc(dst, slot)
+        self.seqs[seq_id].table[j] = BlockLoc(dst, slot, loc.version)  # same bytes, same version
         self._update_peaks()
+        if self.prefetcher is not None and pair.startswith("gpu->"):
+            self.prefetcher.on_evicted(key)  # the next layer will need it from its new tier
 
     def _update_peaks(self) -> None:
         for t in TIERS:
@@ -292,6 +384,10 @@ class BlockManager:
 
     def _new_block(self, seq_id: int) -> None:
         """Append a block to the sequence, on the GPU. The previous newest block becomes evictable."""
+        with self._lock:
+            self._new_block_locked(seq_id)
+
+    def _new_block_locked(self, seq_id: int) -> None:
         seq = self.seqs[seq_id]
         seq.table.append(None)  # now the new block is the newest, so the old newest is no longer protected
         key = (seq_id, len(seq.table) - 1)
@@ -305,7 +401,7 @@ class BlockManager:
             )
         slot = self.gpu.alloc()
         self.owner["gpu"][slot] = key
-        seq.table[-1] = BlockLoc("gpu", slot)
+        seq.table[-1] = BlockLoc("gpu", slot, self._next_gen())
         self.policy.on_new_block(key)
         self._update_peaks()
 
@@ -314,12 +410,16 @@ class BlockManager:
         loc = self.seqs[key[0]].table[key[1]]
         if loc.tier == "gpu":
             return loc.slot
-        exclude = self._protected() | pinned | {key}
-        if self._make_room("gpu", exclude):
-            self._move(key, "gpu")
-        elif not self._swap_up(key, exclude):
-            return None
-        return self.seqs[key[0]].table[key[1]].slot
+        while True:
+            with self._lock:
+                if key not in self._inflight:  # a block whose copy is in flight is never moved
+                    exclude = self._protected() | pinned | {key}
+                    if self._make_room("gpu", exclude):
+                        self._move(key, "gpu")
+                    elif not self._swap_up(key, exclude):
+                        return None
+                    return self.seqs[key[0]].table[key[1]].slot
+            self.prefetcher.wait_key(key)  # outside the lock, so the worker can finish and unpin
 
     def _swap_up(self, key: BlockKey, exclude: set[BlockKey]) -> bool:
         """Move `key` up when the tiers below have no spare slot: stage it, free its slot, then evict into it.
@@ -353,7 +453,7 @@ class BlockManager:
         pair = f"{loc.tier}->gpu"
         self.stats.moved_blocks[pair] += 1
         self.stats.moved_bytes[pair] += self.bytes_per_block
-        self.seqs[seq_id].table[j] = BlockLoc("gpu", slot)
+        self.seqs[seq_id].table[j] = BlockLoc("gpu", slot, loc.version)
         self._update_peaks()
         return True
 
@@ -390,6 +490,9 @@ class BlockManager:
             self.policy.begin_step()
             while len(seq.table) <= last:
                 self._new_block(seq_id)
+        if self.prefetcher is not None:
+            # Lookahead of exactly one layer; the last layer prefetches layer 0 of the next step.
+            self.prefetcher.schedule(seq_id, (layer_idx + 1) % self.n_layer)
 
         # Write the new tokens. Normally they all land in the newest block (already on the GPU).
         touched = {(seq_id, j) for j in range(first, last + 1)}
@@ -404,11 +507,14 @@ class BlockManager:
             dst = self.gpu.storage[slot, layer_idx]  # (2, H, BS, D)
             dst[0, :, a - j * BS : b - j * BS] = k_new[0, :, a - start : b - start].to(self.dtype)
             dst[1, :, a - j * BS : b - j * BS] = v_new[0, :, a - start : b - start].to(self.dtype)
+            self.seqs[seq_id].table[j].version = self._next_gen()  # the bytes changed: older copies are stale
             self.policy.on_access((seq_id, j))
 
         if layer_idx == self.n_layer - 1:
             seq.length = end
         kv = self._gather(seq_id, layer_idx, end)  # (2, H, end, D)
+        if self.prefetcher is not None:
+            self.prefetcher.retire_layer(layer_idx)  # staged slices this layer did not use
         return kv[0].unsqueeze(0), kv[1].unsqueeze(0)
 
     def _gather(self, seq_id: int, layer_idx: int, end: int) -> torch.Tensor:
@@ -427,9 +533,18 @@ class BlockManager:
             return out[:, :, :end]
 
         out = torch.empty((2, self.n_head, n * BS, self.head_size), device=self.device, dtype=self.dtype)
+        pf = self.prefetcher
         for j in range(n):
             loc = seq.table[j]
             self.stats.found_in[loc.tier] += 1
+            if pf is not None and loc.tier != "gpu":
+                entry = pf.take((seq_id, j), layer_idx)
+                if entry is not None:  # staged by the worker, generation checked: use it
+                    out[:, :, j * BS : (j + 1) * BS] = pf.buffer(entry)
+                    pf.release(entry)
+                    self.policy.on_access((seq_id, j))
+                    continue
+                self.stats.fallbacks += 1
             slot = self._ensure_on_gpu((seq_id, j), set())
             # Copy right away: fetching a later block may evict this one again.
             src = self.gpu.storage[slot, layer_idx] if slot is not None else self._bypass_read(loc, layer_idx)
@@ -483,6 +598,9 @@ class BlockManager:
                 for j, loc in enumerate(seq.table):
                     if self.policy.pinned((sid, j), "gpu"):
                         assert loc.tier == "gpu", f"seq {sid}: pinned block {j} left the GPU"
+        versions = [loc.version for s in self.seqs.values() for loc in s.table]
+        assert len(versions) == len(set(versions)), "two blocks share a data version"
+        assert not self._inflight or self.prefetcher is not None, "blocks pinned with no prefetcher"
         for t in TIERS:
             tier = self.tiers[t]
             assert len(tier.free_slots) == len(set(tier.free_slots)), f"{t}: duplicate free slots"
