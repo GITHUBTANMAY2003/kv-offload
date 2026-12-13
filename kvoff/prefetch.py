@@ -47,6 +47,10 @@ Correctness never depends on prefetch
   copies on every move made prefetch useless on MPS: a fallback promotion
   evicts another block, which discarded that block's staged copy, which caused
   the next fallback, and so on.
+* If an eviction fails only because its candidates are pinned, the main thread
+  releases the manager's lock, waits for those copies (`wait_unpinned`) and
+  tries again. This cannot deadlock: the only lock the worker needs is the
+  manager's, and the main thread never waits for the worker while holding it.
 * An exception in the worker is stored and re-raised in the main thread (as
   PrefetchError) at the next schedule / take / close. Waiting never hangs on a
   dead worker.
@@ -224,7 +228,11 @@ class Prefetcher:
         for k in [k for k in self.entries if k[1] == layer]:
             e = self.entries.pop(k)
             e.cancelled = True
-            self._wait(e)
+            if not e.done.is_set():  # decoding waits here too, so it is stall like any other late copy
+                t0 = time.perf_counter()
+                self._wait(e)
+                self.mgr.stats.stall_prefetch_late_s += time.perf_counter() - t0
+            self.check()
             self.mgr.stats.prefetch_wasted += 1
             self._free(e)
 
@@ -237,14 +245,16 @@ class Prefetcher:
             self.mgr.stats.prefetch_wasted += 1
             self._free(e)
 
-    def wait_key(self, key: BlockKey) -> None:
-        """Wait until no copy of `key` is in flight (before the main thread moves that block)."""
-        pending = [e for e in self.entries.values() if e.key == key and not e.done.is_set()]
-        for e in pending:
-            self._wait(e)
-        if not pending:
-            time.sleep(0.0001)  # the worker is between unpinning and marking done
-            self.check()
+    def wait_unpinned(self, keys: set[BlockKey]) -> None:
+        """Wait for the in-flight copy of one of `keys` to end. The caller then re-checks under the lock.
+
+        Only copies that have started are waited for: queued ones do not pin their block.
+        """
+        for e in list(self.entries.values()):
+            if e.key in keys and e.state == IN_FLIGHT and not e.done.is_set():
+                self._wait(e)
+                return
+        self.check()  # already unpinned since the caller looked (or the worker died)
 
     def wait_idle(self) -> None:
         """Wait until every queued entry is finished (tests and benchmarks)."""

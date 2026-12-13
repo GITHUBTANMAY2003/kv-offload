@@ -11,8 +11,9 @@ Every configuration runs with prefetch off and on. The two runs alternate inside
 each repeat, so they see the same machine conditions. Columns:
 
   ms_per_token            median over repeats
-  stall_ms_per_token      median total stall: sync moves (fallback) + waiting on prefetches
-  fallback_stall_ms_per_token / prefetch_wait_ms_per_token   the two parts of it
+  stall_ms_per_token      median total stall: sync moves (fallback) + waiting on prefetches + pin waits
+  fallback_stall_ms_per_token / prefetch_wait_ms_per_token / pin_wait_ms_per_token   its parts (medians)
+  pin_waits               moves that had to wait for a block pinned by an in-flight copy (one run)
   stall_reduction_pct     (stall off - stall on) / stall off, per configuration
   prefetch_hits / late / wasted / stale / fallbacks           one run's counts
   staging_kib             device memory of the prefetch staging buffers
@@ -119,7 +120,7 @@ def bench_device(device, cfg, warmup, repeats):
             mgrs = {pf: BlockManager.from_config(cfg, model.config, device=device, gpu_blocks=gpu, cpu_blocks=cpu,
                                                  ssd_blocks=ssd, policy=policy, prefetch=pf,
                                                  scratch_dir=ROOT / cfg["scratch_dir"]) for pf in (False, True)}
-            samples = {pf: dict(t=[], stall=[], fb=[], wait=[]) for pf in mgrs}
+            samples = {pf: dict(t=[], stall=[], fb=[], wait=[], pin=[]) for pf in mgrs}
             last = {}
             try:
                 for i in range(warmup + repeats):
@@ -133,6 +134,7 @@ def bench_device(device, cfg, warmup, repeats):
                             samples[pf]["stall"].append(s.total_stall_s)
                             samples[pf]["fb"].append(s.stall_s)
                             samples[pf]["wait"].append(s.stall_prefetch_ready_s + s.stall_prefetch_late_s)
+                            samples[pf]["pin"].append(s.stall_pin_wait_s)
                         last[pf] = (out.cpu(), mgr.stats.as_dict(), mgr.staging_bytes)
             finally:
                 for mgr in mgrs.values():
@@ -146,6 +148,7 @@ def bench_device(device, cfg, warmup, repeats):
                     stall_ms_per_token=1000 * med["stall"] / new,
                     fallback_stall_ms_per_token=1000 * med["fb"] / new,
                     prefetch_wait_ms_per_token=1000 * med["wait"] / new,
+                    pin_wait_ms_per_token=1000 * med["pin"] / new, pin_waits=s["pin_waits"],
                     gpu_hit_rate=s["gpu_hit_rate"], prefetch_issued=s["prefetch_issued"],
                     prefetch_hits=s["prefetch_hits"], prefetch_late=s["prefetch_late"],
                     prefetch_wasted=s["prefetch_wasted"], prefetch_stale=s["prefetch_stale"],
@@ -280,7 +283,7 @@ def main():
     pd.set_option("display.width", 250)
     pd.set_option("display.max_columns", 30)
     show = ["device", "policy", "spill", "gpu_blocks", "prefetch", "ms_per_token", "stall_ms_per_token",
-            "stall_reduction_pct", "prefetch_hits", "prefetch_late", "prefetch_wasted", "fallbacks", "staging_kib",
+            "stall_reduction_pct", "prefetch_hits", "prefetch_late", "prefetch_wasted", "fallbacks", "pin_waits", "staging_kib",
             "outputs_match"]
     print("\n" + df[show].to_string(index=False, float_format=lambda x: f"{x:.2f}", na_rep="-"))
     print(f"\nAll outputs match the uncached baseline: {bool(df['outputs_match'].all())}")

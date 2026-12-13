@@ -118,7 +118,9 @@ class OffloadStats:
     prefetch_stale: int = 0  # discarded because the block moved after it was copied (also in wasted)
     fallbacks: int = 0  # non-GPU reads served by the synchronous path while prefetch was on
     stall_prefetch_ready_s: float = 0.0  # time spent taking ready entries
-    stall_prefetch_late_s: float = 0.0  # time spent waiting for late entries
+    stall_prefetch_late_s: float = 0.0  # time spent waiting for late entries, used or not
+    pin_waits: int = 0  # times a move had to wait for a block pinned by an in-flight copy
+    stall_pin_wait_s: float = 0.0  # time spent in those waits
     peak_used: dict = field(default_factory=lambda: {t: 0 for t in TIERS})  # most blocks held at once
 
     @property
@@ -135,7 +137,7 @@ class OffloadStats:
 
     @property
     def total_stall_s(self) -> float:
-        return self.stall_s + self.stall_prefetch_ready_s + self.stall_prefetch_late_s
+        return self.stall_s + self.stall_prefetch_ready_s + self.stall_prefetch_late_s + self.stall_pin_wait_s
 
     def as_dict(self) -> dict:
         d = {
@@ -150,6 +152,8 @@ class OffloadStats:
             "total_stall_s": self.total_stall_s,
             "stall_prefetch_ready_s": self.stall_prefetch_ready_s,
             "stall_prefetch_late_s": self.stall_prefetch_late_s,
+            "stall_pin_wait_s": self.stall_pin_wait_s,
+            "pin_waits": self.pin_waits,
             "prefetch_issued": self.prefetch_issued,
             "prefetch_hits": self.prefetch_hits,
             "prefetch_late": self.prefetch_late,
@@ -216,6 +220,7 @@ class BlockManager:
         # which takes it only to look a block up and pin it. _inflight: key -> copies in flight (pinned).
         self._lock = threading.RLock()
         self._inflight: dict[BlockKey, int] = {}
+        self._pin_blockers: set[BlockKey] = set()  # pinned blocks that made the last _make_room fail
         self._gen = 0
         # Staging: one layer slice per slot. Default: every block that can live off the GPU, twice
         # (the layer being read and the next layer being filled).
@@ -345,6 +350,9 @@ class BlockManager:
         """Free one slot in `tier` by moving a victim one tier down (recursively). False if impossible.
 
         Lower tiers are checked before anything moves, so a failure leaves every tier unchanged.
+
+        If a tier has no victim only because its candidates are pinned by in-flight prefetch copies, they
+        are added to `_pin_blockers`: the caller should release the lock, wait for them and try again.
         """
         if self.tiers[tier].num_free > 0:
             return True
@@ -353,12 +361,30 @@ class BlockManager:
         candidates = [k for k in self.owner[tier].values() if k not in exclude and k not in self._inflight]
         victim = self.policy.choose_victim(candidates, tier)
         if victim is None:
+            self._pin_blockers.update(k for k in self.owner[tier].values() if k in self._inflight
+                                      and k not in exclude and not self.policy.pinned(k, tier))
             return False
         lower = self._lower_tier(tier)
         if lower is None or not self._make_room(lower, exclude):
             return False
         self._move(victim, lower)
         return True
+
+    def _wait_for_pins(self, keys: set[BlockKey]) -> None:
+        """Wait until a copy pinning one of `keys` ends, and count the wait as stall.
+
+        Must be called without the lock: the worker needs it to unpin. The lock is re-entrant, so holding
+        it here would be a silent deadlock; refuse instead. Nothing else the worker uses (queue, SSD
+        buffer, staging slot) is ever held by the main thread, so it can always finish.
+        """
+        if self._lock._is_owned():
+            raise RuntimeError("cannot wait for the prefetch worker while holding the manager lock")
+        t0 = time.perf_counter()
+        try:
+            self.prefetcher.wait_unpinned(keys)
+        finally:
+            self.stats.pin_waits += 1
+            self.stats.stall_pin_wait_s += time.perf_counter() - t0
 
     def _move(self, key: BlockKey, dst: str) -> None:
         """Copy a block to `dst`, free its old slot and repoint the block table. Timed as stall."""
@@ -389,15 +415,23 @@ class BlockManager:
 
     def _new_block(self, seq_id: int) -> None:
         """Append a block to the sequence, on the GPU. The previous newest block becomes evictable."""
-        with self._lock:
-            self._new_block_locked(seq_id)
+        while True:
+            with self._lock:
+                blockers = self._new_block_locked(seq_id)
+            if not blockers:
+                return
+            self._wait_for_pins(blockers)  # outside the lock; terminates, as no new copies are queued here
 
-    def _new_block_locked(self, seq_id: int) -> None:
+    def _new_block_locked(self, seq_id: int) -> set[BlockKey]:
+        """Place the block, or return the pinned blocks to wait for. Raises if waiting cannot help."""
         seq = self.seqs[seq_id]
+        self._pin_blockers.clear()
         seq.table.append(None)  # now the new block is the newest, so the old newest is no longer protected
         key = (seq_id, len(seq.table) - 1)
         if not self._make_room("gpu", self._protected()):
             seq.table.pop()
+            if self._pin_blockers:
+                return set(self._pin_blockers)
             raise OffloadError(
                 f"cannot place a new KV block for sequence {seq_id}: "
                 + ", ".join(f"{t.upper()} {self.tiers[t].num_used}/{self.tiers[t].capacity}" for t in TIERS)
@@ -409,6 +443,7 @@ class BlockManager:
         seq.table[-1] = BlockLoc("gpu", slot, self._next_gen())
         self.policy.on_new_block(key)
         self._update_peaks()
+        return set()
 
     def _ensure_on_gpu(self, key: BlockKey, pinned: set[BlockKey]) -> int | None:
         """GPU slot of `key`, moving it up if needed. None if no GPU slot could be freed."""
@@ -417,14 +452,20 @@ class BlockManager:
             return loc.slot
         while True:
             with self._lock:
-                if key not in self._inflight:  # a block whose copy is in flight is never moved
+                if key in self._inflight:  # a block whose copy is in flight is never moved
+                    blockers = {key}
+                else:
+                    self._pin_blockers.clear()
                     exclude = self._protected() | pinned | {key}
                     if self._make_room("gpu", exclude):
                         self._move(key, "gpu")
-                    elif not self._swap_up(key, exclude):
+                        return self.seqs[key[0]].table[key[1]].slot
+                    if self._swap_up(key, exclude):
+                        return self.seqs[key[0]].table[key[1]].slot
+                    if not self._pin_blockers:
                         return None
-                    return self.seqs[key[0]].table[key[1]].slot
-            self.prefetcher.wait_key(key)  # outside the lock, so the worker can finish and unpin
+                    blockers = set(self._pin_blockers)
+            self._wait_for_pins(blockers)  # outside the lock, so the worker can finish and unpin
 
     def _swap_up(self, key: BlockKey, exclude: set[BlockKey]) -> bool:
         """Move `key` up when the tiers below have no spare slot: stage it, free its slot, then evict into it.
