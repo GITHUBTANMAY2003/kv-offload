@@ -25,6 +25,9 @@ the floor that offloading plus prefetch can approach on this implementation.
 Outputs: results/phase5_prefetch.csv, results/phase5_stall.png, results/phase5_breakdown.png
 
     python bench/bench_prefetch.py [--devices cpu mps] [--repeats 5]
+
+With --devices, only those devices are rerun; their rows replace the old ones in
+the existing CSV and the charts are redrawn from the merged table.
 """
 
 from __future__ import annotations
@@ -263,7 +266,14 @@ def main():
 
     RESULTS.mkdir(exist_ok=True)
     df = pd.DataFrame(rows)
-    df.to_csv(RESULTS / "phase5_prefetch.csv", index=False, float_format="%.4f")
+    csv = RESULTS / "phase5_prefetch.csv"
+    if args.devices and csv.exists():  # keep the other devices' rows from the previous run
+        old = pd.read_csv(csv)
+        old = old[~old.device.isin([d.type for d in devices])]
+        df = pd.concat([old, df], ignore_index=True)
+        order = {"cpu": 0, "mps": 1, "cuda": 2}
+        df = df.sort_values("device", key=lambda c: c.map(order), kind="stable").reset_index(drop=True)
+    df.to_csv(csv, index=False, float_format="%.4f")
     plot_stall(df, RESULTS / "phase5_stall.png")
     plot_breakdown(df, RESULTS / "phase5_breakdown.png")
 

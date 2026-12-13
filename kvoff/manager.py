@@ -84,6 +84,11 @@ class BlockLoc:
 class _Sequence:
     table: list[BlockLoc | None] = field(default_factory=list)  # None only while a new block is being placed
     length: int = 0
+    # Device copy of the GPU slot ids, for the all-on-GPU gather. Building it is a blocking host -> device
+    # copy (about 0.4 ms on MPS), so it is reused until the slots change. Keyed by the slots themselves,
+    # so no move, swap or new block can leave it stale.
+    gather_slots: tuple[int, ...] | None = None
+    gather_idx: torch.Tensor | None = None
 
 
 def _sync(device: torch.device) -> None:
@@ -527,7 +532,11 @@ class BlockManager:
             self.stats.found_in["gpu"] += n
             for j in range(n):
                 self.policy.on_access((seq_id, j))
-            idx = torch.tensor([loc.slot for loc in seq.table], device=self.device)
+            slots = tuple(loc.slot for loc in seq.table)
+            if slots != seq.gather_slots:
+                seq.gather_idx = torch.tensor(slots, device=self.device)
+                seq.gather_slots = slots
+            idx = seq.gather_idx
             blocks = self.gpu.storage[idx, layer_idx]  # (n, 2, H, BS, D)
             out = blocks.permute(1, 2, 0, 3, 4).reshape(2, self.n_head, n * BS, self.head_size)
             return out[:, :, :end]

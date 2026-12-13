@@ -301,3 +301,39 @@ def test_h2o_device_scores_match_a_host_side_sum(tmp_path):
         mgr.report_attention = spy
         generate_offloaded(model, prompt, 121, temperature=0, manager=mgr, seq_id=sid, keep_sequence=True)
         torch.testing.assert_close(mgr.policy._device_sums[sid].cpu(), reference)
+
+
+def test_gather_index_is_reused_until_the_slots_change(tmp_path):
+    """The all-on-GPU gather keeps its device slot index between layers and steps (no host -> device copy
+    per layer), and rebuilds it as soon as a new block or a move changes the slots."""
+    model = make_model()
+    prompt = rand_prompt(model, 7, seed=14)
+    with manager(model, 8, policy="lru", scratch=tmp_path) as mgr:
+        sid = 0
+        generate_offloaded(model, prompt, 40, temperature=0, manager=mgr, seq_id=sid, keep_sequence=True)
+        seq = mgr.seqs[sid]
+        idx = seq.gather_idx
+        assert seq.gather_slots == tuple(loc.slot for loc in seq.table)
+        builds = []
+        real_tensor = torch.tensor
+
+        def counting_tensor(*a, **kw):
+            builds.append(1)
+            return real_tensor(*a, **kw)
+
+        torch.tensor = counting_tensor
+        try:
+            pos = mgr.seq_len(sid)
+            model(torch.zeros((1, 1), dtype=torch.long), cache=mgr, start_pos=pos, seq_id=sid)  # same block
+        finally:
+            torch.tensor = real_tensor
+        assert not builds and seq.gather_idx is idx, "index rebuilt although the slots did not change"
+
+        mgr.check_invariants()
+        # A new block changes the slots: the next gather must use a fresh, correct index.
+        while mgr.seq_len(sid) % BS:
+            pos = mgr.seq_len(sid)
+            model(torch.zeros((1, 1), dtype=torch.long), cache=mgr, start_pos=pos, seq_id=sid)
+        model(torch.zeros((1, 1), dtype=torch.long), cache=mgr, start_pos=mgr.seq_len(sid), seq_id=sid)
+        assert seq.gather_idx is not idx
+        assert seq.gather_idx.tolist() == [loc.slot for loc in seq.table]
