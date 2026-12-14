@@ -91,7 +91,7 @@ kv-offload/
   configs/*.yaml
   tests/                  # pytest: correctness vs baseline
   bench/                  # benchmark scripts
-  notebooks/colab_t4.ipynb
+  notebooks/kv_offload_t4_benchmark.ipynb
   results/*.csv, *.png
 ```
 
