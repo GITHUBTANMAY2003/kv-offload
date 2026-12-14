@@ -13,6 +13,7 @@ dependencies = ["torch", "numpy", "pyyaml"]
 
 [project.optional-dependencies]
 dev = ["pytest", "pandas", "matplotlib"]
+hf = ["transformers==5.27.1", "accelerate==1.16.0"]  # Phase 6; pinned because the Cache interface changes
 
 [tool.setuptools.packages.find]
 include = ["kvoff*"]

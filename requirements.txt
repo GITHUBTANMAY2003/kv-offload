@@ -4,3 +4,5 @@ pytest
 pyyaml
 pandas
 matplotlib
+transformers==5.27.1
+accelerate==1.16.0
