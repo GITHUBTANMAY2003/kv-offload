@@ -1,1 +1,1 @@
-"""Model code (Phase 1)."""
+"""Model code."""

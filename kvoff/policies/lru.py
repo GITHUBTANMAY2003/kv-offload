@@ -1,8 +1,4 @@
-"""Phase 4: least-recently-used eviction policy.
-
-Evicts the block whose last read (or creation) is oldest. The only pinned
-block is each sequence's newest one, and the manager already excludes that.
-"""
+"""Least-recently-used eviction policy."""
 
 from __future__ import annotations
 
@@ -12,6 +8,8 @@ from kvoff.policies import BlockKey, EvictionPolicy
 
 
 class LRUPolicy(EvictionPolicy):
+    """Evicts the block whose last read (or creation) is oldest."""
+
     name = "lru"
 
     def __init__(self):
@@ -29,7 +27,7 @@ class LRUPolicy(EvictionPolicy):
 
     def _pick(self, candidates: list[BlockKey], tier: str) -> BlockKey:
         allowed = set(candidates)
-        for key in self._order:  # oldest first
+        for key in self._order:
             if key in allowed:
                 return key
         raise KeyError("candidate blocks unknown to the LRU policy")

@@ -1,9 +1,4 @@
-"""Phase 4 tests: the three-tier block manager must give exactly the same tokens as no cache.
-
-Blocks only ever move between GPU / CPU / SSD; they are never dropped. Each
-test builds a small random model with the full 128-token context, so one
-sequence spans 8 blocks of 16 tokens.
-"""
+"""The three-tier block manager must give exactly the same tokens as no cache."""
 
 import pytest
 import torch
@@ -36,7 +31,6 @@ def manager(model, gpu, cpu=0, ssd=0, policy="lru", device="cpu", scratch=None):
                         scratch_dir=scratch or "scratch/kv_ssd_test")
 
 
-# 1. GPU budget smaller than the sequence: exact match, both policies, CPU and MPS.
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("policy", POLICIES)
 @pytest.mark.parametrize("gpu_blocks,prompt_len", [(2, 7), (3, 7), (4, 40), (5, 100)])
@@ -63,7 +57,6 @@ def test_sampled_offloaded_matches_uncached_with_same_seed(policy, tmp_path):
     assert torch.equal(got, expected)
 
 
-# 2. Tiers so small that blocks reach the SSD: still exact, and the stats show SSD reads.
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("policy", POLICIES)
 def test_offloaded_matches_when_blocks_spill_to_ssd(device, policy, tmp_path):
@@ -99,7 +92,6 @@ def test_all_tiers_full_raises_clear_error(tmp_path):
         assert all(mgr.tiers[t].num_used == 0 for t in mgr.tiers)
 
 
-# 3. The SSD tier round-trips a block bit for bit.
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_ssd_tier_round_trips_bit_for_bit(dtype, tmp_path):
     shape = (3, 2, 4, BS, 8)
@@ -124,7 +116,6 @@ def test_ssd_tier_round_trips_bit_for_bit(dtype, tmp_path):
     assert not tier.path.exists(), "close() deletes the scratch file"
 
 
-# 4. The newest block, and for H2O the sink block, are never evicted.
 @pytest.mark.parametrize("policy", POLICIES)
 def test_newest_and_sink_blocks_are_never_evicted(policy, tmp_path):
     model = make_model()
@@ -160,7 +151,6 @@ def test_h2o_needs_room_for_sink_plus_newest():
         manager(model, 1, cpu=8, policy="h2o")
 
 
-# 5. Freeing a sequence returns its blocks in every tier.
 def test_free_sequence_releases_blocks_in_every_tier(tmp_path):
     model = make_model()
     prompt = rand_prompt(model, 7, seed=9)
@@ -173,7 +163,6 @@ def test_free_sequence_releases_blocks_in_every_tier(tmp_path):
             assert tier.num_used == 0 and tier.num_free == tier.capacity, name
             assert not mgr.owner[name]
         mgr.check_invariants()
-        # The freed slots are reused by the next sequence and it still decodes correctly.
         expected = generate(model, prompt, 121, temperature=0)
         assert torch.equal(generate_offloaded(model, prompt, 121, temperature=0, manager=mgr), expected)
 
@@ -183,20 +172,18 @@ def generate_and_keep(model, prompt, mgr, new=121, sid=0):
     return sid
 
 
-# 6. The block table always points at valid, unique slots after a long run with lots of movement.
 @pytest.mark.parametrize("policy", POLICIES)
 def test_block_tables_stay_valid_with_interleaved_sequences(policy, tmp_path):
     model = make_model()
     lengths = [128, 90, 60]
     prompts = [rand_prompt(model, 5 + i, seed=20 + i) for i in range(3)]
     expected = [generate(model, p, L - p.shape[1], temperature=0) for p, L in zip(prompts, lengths)]
-    total_blocks = sum(-(-L // BS) for L in lengths)  # 8 + 6 + 4 = 18
-    # H2O pins a sink and a newest block per sequence: 3 sequences need 6 GPU blocks just for those.
+    total_blocks = sum(-(-L // BS) for L in lengths)
+    # H2O pins a sink and a newest block per sequence, so 3 sequences need 6 GPU blocks.
     gpu = 4 if policy == "lru" else 7
     with manager(model, gpu, cpu=4, ssd=total_blocks - gpu - 4, policy=policy, scratch=tmp_path) as mgr:
         sids = [mgr.add_sequence() for _ in prompts]
         tokens = [p.clone() for p in prompts]
-        # Prefill each sequence one block at a time, then decode round-robin.
         for sid, p in zip(sids, prompts):
             for s in range(0, p.shape[1], BS):
                 logits, _ = model(p[:, s : s + BS], cache=mgr, start_pos=s, seq_id=sid)
@@ -222,7 +209,6 @@ def test_block_tables_stay_valid_with_interleaved_sequences(policy, tmp_path):
             mgr.check_invariants()
 
 
-# 7. Everything fits on the GPU: zero misses, zero moves, and output still matches.
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("policy", POLICIES)
 def test_everything_fits_on_gpu_has_no_misses(device, policy, tmp_path):
@@ -271,12 +257,12 @@ def test_h2o_reads_scores_back_lazily_at_most_once_per_step(device, tmp_path):
     expected = generate(model, prompt, 121, temperature=0)
     passes = 1 + 120  # one prefill chunk (7 tokens) + 120 single-token decode steps
 
-    with manager(model, 8, policy="h2o", device=device, scratch=tmp_path) as mgr:  # everything fits
+    with manager(model, 8, policy="h2o", device=device, scratch=tmp_path) as mgr:
         got = generate_offloaded(model, prompt, 121, temperature=0, manager=mgr)
         assert mgr.policy.readbacks == 0, "no eviction, so the scores are never read back"
     assert torch.equal(got.cpu(), expected.cpu())
 
-    with manager(model, 4, cpu=4, policy="h2o", device=device, scratch=tmp_path) as mgr:  # evicts constantly
+    with manager(model, 4, cpu=4, policy="h2o", device=device, scratch=tmp_path) as mgr:
         got = generate_offloaded(model, prompt, 121, temperature=0, manager=mgr)
         assert 0 < mgr.policy.readbacks <= passes
         assert mgr.stats.misses > 0
@@ -305,8 +291,7 @@ def test_h2o_device_scores_match_a_host_side_sum(tmp_path):
 
 
 def test_gather_index_is_reused_until_the_slots_change(tmp_path):
-    """The all-on-GPU gather keeps its device slot index between layers and steps (no host -> device copy
-    per layer), and rebuilds it as soon as a new block or a move changes the slots."""
+    """The gather's device slot index is reused between layers and rebuilt when a block's slot changes."""
     model = make_model()
     prompt = rand_prompt(model, 7, seed=14)
     with manager(model, 8, policy="lru", scratch=tmp_path) as mgr:
@@ -325,13 +310,12 @@ def test_gather_index_is_reused_until_the_slots_change(tmp_path):
         torch.tensor = counting_tensor
         try:
             pos = mgr.seq_len(sid)
-            model(torch.zeros((1, 1), dtype=torch.long), cache=mgr, start_pos=pos, seq_id=sid)  # same block
+            model(torch.zeros((1, 1), dtype=torch.long), cache=mgr, start_pos=pos, seq_id=sid)
         finally:
             torch.tensor = real_tensor
         assert not builds and seq.gather_idx is idx, "index rebuilt although the slots did not change"
 
         mgr.check_invariants()
-        # A new block changes the slots: the next gather must use a fresh, correct index.
         while mgr.seq_len(sid) % BS:
             pos = mgr.seq_len(sid)
             model(torch.zeros((1, 1), dtype=torch.long), cache=mgr, start_pos=pos, seq_id=sid)

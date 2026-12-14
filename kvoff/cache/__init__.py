@@ -1,1 +1,1 @@
-"""KV cache implementations (Phases 2-3)."""
+"""KV cache implementations."""

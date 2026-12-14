@@ -1,24 +1,4 @@
-"""Phase 3: paged KV cache with fixed-size blocks, a block pool and per-request block tables.
-
-The idea behind vLLM's PagedAttention, without the custom kernel:
-
-* One pool is allocated up front. Per layer there is a key pool and a value
-  pool shaped (num_blocks, H, block_size, D). A block holds block_size tokens.
-* A physical block id means the same slot in every layer's pool, so one
-  block table per sequence covers all layers.
-* Each sequence has a block table: logical block i of the sequence lives in
-  physical block table[i]. Token t is stored in block table[t // block_size]
-  at slot t % block_size.
-* A new block is taken from the free list only when the sequence's last block
-  is full. Existing tokens are never moved or copied, so there is no
-  fragmentation and any block can later be moved on its own (Phase 4).
-
-Attention in tiny_gpt.py still wants contiguous (B, H, T, D) keys and values,
-so `update` gathers the sequence's blocks in table order and trims them to the
-real length. A real PagedAttention kernel reads the blocks in place instead.
-
-Shape legend: H = heads, D = head size, NB = num_blocks, BS = block_size, T = tokens.
-"""
+"""Paged KV cache: fixed-size blocks from one shared pool, with a block table per sequence."""
 
 from __future__ import annotations
 
@@ -28,14 +8,16 @@ import torch
 
 
 class OutOfBlocks(RuntimeError):
-    """The pool has no free blocks left. Phase 4 handles this by offloading blocks."""
+    """The pool has no free blocks left."""
 
 
 @dataclass
 class _Sequence:
-    table: list[int] = field(default_factory=list)  # physical block ids, in logical order
-    length: int = 0  # tokens whose K/V are written in every layer
-    table_tensor: torch.Tensor | None = None  # `table` as a device tensor, rebuilt when it grows
+    """Block table and length of one sequence."""
+
+    table: list[int] = field(default_factory=list)
+    length: int = 0
+    table_tensor: torch.Tensor | None = None
 
 
 class PagedKVCache:
@@ -57,18 +39,14 @@ class PagedKVCache:
         self.device = torch.device(device)
         self.dtype = dtype
 
-        # The whole pool, allocated once: per layer (NB, H, BS, D) for keys and for values.
         shape = (num_blocks, self.n_head, block_size, self.head_size)
         self.k_pools = [torch.zeros(shape, device=self.device, dtype=dtype) for _ in range(self.n_layer)]
         self.v_pools = [torch.zeros(shape, device=self.device, dtype=dtype) for _ in range(self.n_layer)]
 
-        self.free_blocks: list[int] = list(range(num_blocks - 1, -1, -1))  # pop() hands out 0, 1, 2, ...
+        self.free_blocks: list[int] = list(range(num_blocks - 1, -1, -1))
         self.seqs: dict[int, _Sequence] = {}
         self._next_id = 0
 
-    # ------------------------------------------------------------------ #
-    # Sequences
-    # ------------------------------------------------------------------ #
     def add_sequence(self, seq_id: int | None = None) -> int:
         """Register a new, empty sequence and return its id."""
         if seq_id is None:
@@ -92,12 +70,9 @@ class PagedKVCache:
     def block_table(self, seq_id: int) -> list[int]:
         return list(self.seqs[seq_id].table)
 
-    # ------------------------------------------------------------------ #
-    # Read / write, called from attention
-    # ------------------------------------------------------------------ #
     def _ensure_capacity(self, seq: _Sequence, n_tokens: int) -> None:
         """Make sure `seq` owns enough blocks for n_tokens. All-or-nothing."""
-        needed = -(-n_tokens // self.block_size) - len(seq.table)  # ceil division
+        needed = -(-n_tokens // self.block_size) - len(seq.table)
         if needed <= 0:
             return
         if needed > len(self.free_blocks):
@@ -113,12 +88,7 @@ class PagedKVCache:
         self, seq_id: int, layer_idx: int, k_new: torch.Tensor, v_new: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Write new K/V for one layer of one sequence; return that layer's full K and V.
-
-        k_new, v_new: (1, H, T_new, D)  -- one sequence per call
-        returns:      (1, H, T_past + T_new, D) each, gathered from the blocks
-
-        The sequence length only advances after the last layer has written,
-        because every layer stores the same token positions.
+        The length only advances after the last layer, so every layer writes to the same positions.
         """
         B, H, T, D = k_new.shape
         if B != 1:
@@ -128,30 +98,25 @@ class PagedKVCache:
         if layer_idx == 0:
             self._ensure_capacity(seq, end)  # raises OutOfBlocks before anything is written
 
-        # Where each new token goes: physical block and slot inside it.
-        pos = torch.arange(start, end, device=self.device)  # (T,)
-        blocks = seq.table_tensor[pos // self.block_size]  # (T,)
-        slots = pos % self.block_size  # (T,)
+        pos = torch.arange(start, end, device=self.device)
+        blocks = seq.table_tensor[pos // self.block_size]
+        slots = pos % self.block_size
 
         k_pool, v_pool = self.k_pools[layer_idx], self.v_pools[layer_idx]
-        # pool[blocks, :, slots] selects (T, H, D); new K/V are (1, H, T, D) -> (T, H, D).
+        # Indexing the pool gives (T, H, D), but new K/V are (1, H, T, D).
         k_pool[blocks, :, slots] = k_new[0].transpose(0, 1).to(self.dtype)
         v_pool[blocks, :, slots] = v_new[0].transpose(0, 1).to(self.dtype)
 
         if layer_idx == self.n_layer - 1:
             seq.length = end
 
-        # Gather this sequence's blocks in table order and trim to the real length.
         n = len(seq.table)
-        k = k_pool[seq.table_tensor]  # (n, H, BS, D)
-        v = v_pool[seq.table_tensor]  # (n, H, BS, D)
-        k = k.transpose(0, 1).reshape(H, n * self.block_size, D)[:, :end]  # (H, end, D)
-        v = v.transpose(0, 1).reshape(H, n * self.block_size, D)[:, :end]  # (H, end, D)
-        return k.unsqueeze(0), v.unsqueeze(0)  # (1, H, end, D)
+        k = k_pool[seq.table_tensor]
+        v = v_pool[seq.table_tensor]
+        k = k.transpose(0, 1).reshape(H, n * self.block_size, D)[:, :end]
+        v = v.transpose(0, 1).reshape(H, n * self.block_size, D)[:, :end]
+        return k.unsqueeze(0), v.unsqueeze(0)
 
-    # ------------------------------------------------------------------ #
-    # Accounting
-    # ------------------------------------------------------------------ #
     @property
     def bytes_per_token(self) -> int:
         """K and V, all layers, one token: 2 * L * H * D * element size."""

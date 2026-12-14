@@ -1,7 +1,4 @@
-"""Phase 2 tests: the naive KV cache must not change what the model computes.
-
-Run on CPU in float32 so comparisons are deterministic.
-"""
+"""The naive KV cache must not change what the model computes."""
 
 from pathlib import Path
 
@@ -19,8 +16,7 @@ def make_model(seed: int = 0) -> TinyGPT:
     torch.manual_seed(seed)
     config = TinyGPTConfig(vocab_size=40, block_size=128, n_layer=3, n_head=4, n_embd=32, dropout=0.0)
     model = TinyGPT(config).eval()
-    # The default 0.02 init gives nearly flat logits, where argmax can flip on
-    # float rounding. A larger output head makes greedy choices clear-cut.
+    # The default init gives nearly flat logits, where float rounding can flip argmax.
     torch.nn.init.normal_(model.head.weight, std=1.0)
     return model
 
@@ -30,7 +26,7 @@ def test_greedy_cached_matches_uncached_up_to_block_size(prompt_len):
     model = make_model()
     torch.manual_seed(prompt_len)
     prompt = torch.randint(0, model.config.vocab_size, (1, prompt_len))
-    new = model.config.block_size - prompt_len  # total length == block_size exactly
+    new = model.config.block_size - prompt_len
 
     expected = generate(model, prompt, max_new_tokens=new, temperature=0)
     got = generate_cached(model, prompt, max_new_tokens=new, temperature=0)
@@ -48,14 +44,14 @@ def test_sampled_cached_matches_uncached_with_same_seed():
 
 def test_prefill_then_one_token_matches_full_forward():
     model = make_model()
-    seq = torch.randint(0, model.config.vocab_size, (2, 21))  # batch of 2
+    seq = torch.randint(0, model.config.vocab_size, (2, 21))
     prompt, last = seq[:, :-1], seq[:, -1:]
 
     with torch.no_grad():
-        full_logits, _ = model(seq)  # (2, 21, V), no cache
+        full_logits, _ = model(seq)
         cache = KVCache(model.config.n_layer)
-        prefill_logits, _ = model(prompt, cache=cache, start_pos=0)  # (2, 20, V)
-        step_logits, _ = model(last, cache=cache, start_pos=prompt.shape[1])  # (2, 1, V)
+        prefill_logits, _ = model(prompt, cache=cache, start_pos=0)
+        step_logits, _ = model(last, cache=cache, start_pos=prompt.shape[1])
 
     assert torch.allclose(prefill_logits, full_logits[:, :-1], atol=1e-5)
     assert torch.allclose(step_logits[:, 0], full_logits[:, -1], atol=1e-5)
@@ -74,7 +70,6 @@ def test_cache_length_grows_by_one_per_decode_step():
             logits, _ = model(next_id, cache=cache, start_pos=before)
             assert len(cache) == before + 1 == 5 + step
             next_id = logits[:, -1].argmax(-1, keepdim=True)
-    # Every layer holds the same number of tokens.
     assert all(k.shape[2] == len(cache) for k in cache.keys)
 
 
@@ -86,7 +81,6 @@ def test_cache_memory_matches_formula():
     tokens = 50
     with torch.no_grad():
         model(torch.randint(0, cfg.vocab_size, (1, tokens)), cache=cache, start_pos=0)
-    # K and V (2) x layers x (heads * head_size = n_embd) x tokens x 4 bytes (float32)
     assert cache.nbytes() == 2 * cfg.n_layer * cfg.n_embd * tokens * 4
 
 
@@ -94,8 +88,7 @@ def test_exceeding_block_size_raises():
     model = make_model()
     prompt = torch.zeros((1, 100), dtype=torch.long)
     with pytest.raises(ValueError, match="block_size"):
-        generate_cached(model, prompt, max_new_tokens=29)  # 100 + 29 = 129 > 128
-    # Exactly block_size is allowed.
+        generate_cached(model, prompt, max_new_tokens=29)
     out = generate_cached(model, prompt, max_new_tokens=28, temperature=0)
     assert out.shape == (1, 128)
 

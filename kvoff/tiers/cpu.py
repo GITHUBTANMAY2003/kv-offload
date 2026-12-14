@@ -1,9 +1,4 @@
-"""Phase 4: CPU tier, KV blocks held in host memory.
-
-Pinned (page-locked) memory is used only when CUDA is available: it is what
-lets CUDA copy host -> device asynchronously (Phase 5). MPS has no pinned
-memory, and on Apple silicon CPU and GPU share the same physical RAM anyway.
-"""
+"""CPU tier: KV blocks in host memory."""
 
 from __future__ import annotations
 
@@ -13,6 +8,8 @@ from kvoff.tiers import TensorTier
 
 
 class CPUTier(TensorTier):
+    """Pinned only when CUDA is available: that is what allows asynchronous copies to the GPU."""
+
     name = "cpu"
 
     def __init__(self, capacity: int, block_shape: tuple[int, ...], dtype: torch.dtype = torch.float32):

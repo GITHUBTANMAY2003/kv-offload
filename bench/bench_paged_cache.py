@@ -1,27 +1,4 @@
-"""Phase 3 benchmark: naive KV cache vs paged KV cache.
-
-Loads checkpoints/tiny_gpt.pt and, on CPU and (if available) MPS:
-
-1. Single sequence, total lengths 32, 64, 128 (greedy):
-   ms/token for generate_cached (naive) and generate_paged (paged, 16-token
-   blocks), whether outputs match the uncached baseline, and KV memory
-   reserved / used / wasted.
-2. Several sequences of different lengths sharing one pool, decoded
-   round-robin: blocks used, memory, and whether each output matches
-   generating it alone.
-
-Memory columns (KiB of K and V, all layers):
-  pool       whole paged pool reserved up front (free blocks included)
-  allocated  memory handed to sequences (for paged: blocks owned by sequences)
-  used       memory holding real tokens
-  wasted     allocated - used (empty slots in partly filled last blocks)
-For comparison, "contiguous" is what a non-paged allocator would reserve:
-a max-length (block_size = 128 tokens) buffer per sequence, up front.
-
-Outputs: results/phase3_paged.csv, results/phase3_memory.png
-
-    python bench/bench_paged_cache.py
-"""
+"""Paged cache benchmark: speed and memory use compared with the naive cache."""
 
 from __future__ import annotations
 
@@ -57,12 +34,12 @@ MULTI_PROMPTS = ["ROMEO:\n", "JULIET:\nO Romeo, ", "First Citizen:\nBefore we pr
                  "KING RICHARD II:\n"]
 MULTI_TOTALS = [40, 128, 75, 100]
 
-# Chart colors: validated categorical slots 1 and 2 (blue, orange), text inks.
 BLUE, ORANGE = "#257de0", "#f47230"
 TEXT, TEXT2, GRID = "#191919", "#666666", "#e6e6e6"
 
 
 def sync(device: torch.device) -> None:
+    """Wait for queued GPU work, so that timings include it."""
     if device.type == "mps":
         torch.mps.synchronize()
     elif device.type == "cuda":
@@ -113,7 +90,6 @@ def single_sequence(model, tok, device, lengths, warmup, repeats):
         t_naive = statistics.median(time_call(run_naive, device) for _ in range(repeats))
         t_paged = statistics.median(time_call(run_paged, device) for _ in range(repeats))
 
-        # Memory at the end of generation: keep the sequence once to read the pool's accounting.
         generate_paged(model, prompt, new, temperature=0, cache=pool, seq_id=0, keep_sequence=True)
         paged_used, paged_alloc = pool.used_bytes(), pool.allocated_bytes()
         paged_wasted, blocks_used = pool.wasted_bytes(), pool.num_used_blocks()
@@ -145,7 +121,7 @@ def multi_sequence(model, tok, device):
     expected = [generate(model, p, n, temperature=0).cpu() for p, n in zip(prompts, news)]
     per_token = 2 * model.config.n_layer * model.config.n_embd * 4
 
-    pool = PagedKVCache(model.config, num_blocks=32, block_size=BLOCK, device=device)  # room for 512 tokens
+    pool = PagedKVCache(model.config, num_blocks=32, block_size=BLOCK, device=device)
     ids = [pool.add_sequence() for _ in prompts]
     outs, last, remaining = [], [], [n - 1 for n in news]
     sync(device)

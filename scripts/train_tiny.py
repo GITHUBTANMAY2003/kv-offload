@@ -1,12 +1,4 @@
-"""Phase 1: train the from-scratch tiny GPT on Tiny Shakespeare.
-
-Downloads the dataset into data/, trains on CUDA or MPS if available (else CPU) for a
-fixed time budget, prints train/val loss as it goes, saves a checkpoint into
-checkpoints/, and prints a generated sample at the end.
-
-    python scripts/train_tiny.py               # ~3 minutes
-    python scripts/train_tiny.py --minutes 10
-"""
+"""Train the tiny GPT on Tiny Shakespeare for a fixed time and save checkpoints/tiny_gpt.pt."""
 
 from __future__ import annotations
 
@@ -43,10 +35,10 @@ def pick_device() -> torch.device:
 
 
 def get_batch(data: torch.Tensor, block_size: int, batch_size: int, device: torch.device):
-    # Random windows of block_size tokens; targets are the same windows shifted by one.
+    """Random windows of tokens; the targets are the same windows shifted by one."""
     starts = torch.randint(len(data) - block_size - 1, (batch_size,))
-    x = torch.stack([data[s : s + block_size] for s in starts])  # (B, T)
-    y = torch.stack([data[s + 1 : s + 1 + block_size] for s in starts])  # (B, T)
+    x = torch.stack([data[s : s + block_size] for s in starts])
+    y = torch.stack([data[s + 1 : s + 1 + block_size] for s in starts])
     return x.to(device), y.to(device)
 
 
@@ -85,7 +77,7 @@ def main() -> None:
     n_train = int(0.9 * len(data))
     splits = {"train": data[:n_train], "val": data[n_train:]}
 
-    config = TinyGPTConfig(vocab_size=tok.vocab_size)  # 4 layers, 4 heads, 128 embd, 128 context
+    config = TinyGPTConfig(vocab_size=tok.vocab_size)
     model = TinyGPT(config).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
 
@@ -129,7 +121,7 @@ def main() -> None:
     )
     print(f"saved checkpoint -> {ckpt_path.relative_to(ROOT)}")
 
-    # Sample on CPU with a seeded generator so the sample is repeatable.
+    # On CPU with a seeded generator, so the sample is repeatable.
     model = model.to("cpu")
     g = torch.Generator().manual_seed(args.seed)
     prompt = torch.tensor([tok.encode("\n")], dtype=torch.long)

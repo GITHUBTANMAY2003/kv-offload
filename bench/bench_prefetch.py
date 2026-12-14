@@ -1,36 +1,4 @@
-"""Phase 5 benchmark: synchronous misses (prefetch off) vs async prefetch (prefetch on).
-
-Same setup as bench_offload.py: checkpoints/tiny_gpt.pt, prompt "ROMEO:\\n" + 121
-new tokens (128 tokens = 8 blocks), greedy. For each device (CPU, MPS / CUDA if
-available), each policy (LRU, attention score) and each GPU budget 2, 3, 4, 6:
-
-* RAM spill: CPU budget = the other blocks.
-* SSD spill: CPU budget 1, SSD = the rest.
-
-Every configuration runs with prefetch off and on. The two runs alternate inside
-each repeat, so they see the same machine conditions. Columns:
-
-  ms_per_token            median over repeats
-  stall_ms_per_token      median total stall: sync moves (fallback) + waiting on prefetches + pin waits
-  fallback_stall_ms_per_token / prefetch_wait_ms_per_token / pin_wait_ms_per_token   its parts (medians)
-  pin_waits               moves that had to wait for a block pinned by an in-flight copy (one run)
-  stall_reduction_pct     (stall off - stall on) / stall off, per configuration
-  prefetch_hits / late / wasted / stale / fallbacks           one run's counts
-  staging_kib             device memory of the prefetch staging buffers
-  outputs_match           tokens identical to the uncached `generate`
-
-Two reference rows per device: "paged" is generate_paged (Phase 3, no manager)
-and "all_gpu" is the BlockManager with all 8 blocks on the GPU (no misses), i.e.
-the floor that offloading plus prefetch can approach on this implementation.
-
-Outputs: results/phase5_prefetch.csv, results/phase5_stall.png, results/phase5_breakdown.png
-
-    python bench/bench_prefetch.py [--devices cpu mps] [--repeats 5]
-
-With --devices, only those devices are rerun; their rows replace the old ones in
-the existing CSV and the charts are redrawn from the merged table.
-With --redraw, nothing is run: the charts are redrawn from the CSV in --results-dir.
-"""
+"""Prefetch benchmark: stall and time per token with the prefetcher off and on."""
 
 from __future__ import annotations
 
@@ -58,7 +26,7 @@ PROMPT = "ROMEO:\n"
 TOTAL = 128
 GPU_BUDGETS = [2, 3, 4, 6]
 POLICIES = ["lru", "h2o"]
-BREAKDOWN = dict(policy="lru", spill="ssd", gpu_blocks=3)  # the representative configuration
+BREAKDOWN = dict(policy="lru", spill="ssd", gpu_blocks=3)
 
 COLORS = {"lru": "#257de0", "h2o": "#f47230"}
 LABELS = {"lru": "LRU", "h2o": "Attention score (H2O)"}
@@ -67,6 +35,7 @@ COMPUTE_GRAY, STALL_RED = "#9aa0a6", "#d93a3a"
 
 
 def sync(device):
+    """Wait for queued GPU work, so that timings include it."""
     if device.type == "mps":
         torch.mps.synchronize()
     elif device.type == "cuda":
@@ -97,6 +66,7 @@ def timed(fn, device):
 
 
 def bench_device(device, cfg, warmup, repeats):
+    """Run every configuration on one device and return one row for each."""
     model, tok = load_model(device)
     prompt = torch.tensor([tok.encode(PROMPT)], device=device)
     new = TOTAL - prompt.shape[1]
@@ -125,7 +95,7 @@ def bench_device(device, cfg, warmup, repeats):
             last = {}
             try:
                 for i in range(warmup + repeats):
-                    for pf, mgr in mgrs.items():  # alternate off / on
+                    for pf, mgr in mgrs.items():  # alternate, so both see the same machine conditions
                         mgr.reset_stats()
                         out, t = timed(lambda: generate_offloaded(model, prompt, new, temperature=0, manager=mgr),
                                        device)
@@ -206,7 +176,7 @@ def plot_stall(df, path):
     fig.suptitle("Stall per token: synchronous misses (prefetch off) vs async prefetch (on)", color=TEXT,
                  fontsize=12, x=0.01, ha="left")
     fig.legend(*axes[0][0].get_legend_handles_labels(), ncol=4, frameon=False, labelcolor=TEXT, fontsize=8,
-               loc="upper left", bbox_to_anchor=(0.005, 1 - 0.3 / fig.get_figheight()))  # above the plots, off the lines
+               loc="upper left", bbox_to_anchor=(0.005, 1 - 0.3 / fig.get_figheight()))
     fig.tight_layout(rect=(0, 0, 1, 1 - 0.35 / fig.get_figheight()))
     fig.savefig(path, dpi=150, facecolor=SURFACE)
     plt.close(fig)
@@ -283,7 +253,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     df = pd.DataFrame(rows)
     csv = out_dir / "phase5_prefetch.csv"
-    if args.devices and csv.exists():  # keep the other devices' rows from the previous run
+    if args.devices and csv.exists():
         old = pd.read_csv(csv)
         old = old[~old.device.isin([d.type for d in devices])]
         df = pd.concat([old, df], ignore_index=True)

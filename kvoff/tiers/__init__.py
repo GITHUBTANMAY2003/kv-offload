@@ -1,12 +1,5 @@
-"""Storage tiers for KV blocks (Phase 4).
-
-Every tier is a store of fixed-size blocks with a capacity (in blocks) and a
-free list. A block is the K and V of every layer for `block_size` tokens, laid
-out as (L, 2, H, BS, D): layer, K-or-V, head, token slot, head dimension. That
-is the same unit as one physical block of the Phase 3 paged cache.
-
-Tiers only store bytes. Which block lives where, and when it moves, is decided
-by kvoff.manager.BlockManager.
+"""Storage tiers: each stores fixed-size KV blocks, with a capacity and a free list.
+A block is (L, 2, H, BS, D): layer, K or V, head, token, head dimension.
 """
 
 from __future__ import annotations
@@ -27,10 +20,9 @@ class BlockTier:
         self.capacity = capacity
         self.block_shape = tuple(block_shape)
         self.dtype = dtype
-        self.free_slots: list[int] = list(range(capacity - 1, -1, -1))  # pop() hands out 0, 1, 2, ...
+        self.free_slots: list[int] = list(range(capacity - 1, -1, -1))
         self.used_slots: set[int] = set()
 
-    # -- free list ------------------------------------------------------- #
     def alloc(self) -> int:
         if not self.free_slots:
             raise RuntimeError(f"{self.name} tier is full ({self.capacity} blocks)")
@@ -56,7 +48,6 @@ class BlockTier:
     def is_full(self) -> bool:
         return not self.free_slots
 
-    # -- sizes ----------------------------------------------------------- #
     @property
     def bytes_per_block(self) -> int:
         elem = torch.empty((), dtype=self.dtype).element_size()
@@ -68,7 +59,6 @@ class BlockTier:
     def used_bytes(self) -> int:
         return self.num_used * self.bytes_per_block
 
-    # -- data (subclasses) ----------------------------------------------- #
     def read(self, slot: int) -> torch.Tensor:
         """The block in `slot`, shape block_shape. May be a view or a reused buffer: copy it before the next read."""
         raise NotImplementedError

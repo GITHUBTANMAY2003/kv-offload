@@ -1,19 +1,4 @@
-"""Phase 2 benchmark: generation with vs without the naive KV cache.
-
-Loads checkpoints/tiny_gpt.pt and, on CPU and (if available) MPS, times greedy
-generation for total lengths of 32, 64 and 128 tokens:
-
-  * uncached: kvoff.model.tiny_gpt.generate        (re-runs the whole sequence each step)
-  * cached:   kvoff.model.tiny_gpt.generate_cached (prefill once, then one token per step)
-
-Outputs:
-  results/phase2_kv_cache.csv     one row per (device, length): ms/token, speedup, cache KiB, outputs match
-  results/phase2_step_times.csv   time of every decode step, for both versions
-  results/phase2_speedup.png      speedup vs total length, per device
-  results/phase2_step_time.png    step time vs sequence position, per device (longest length)
-
-    python bench/bench_kv_cache.py
-"""
+"""KV cache benchmark: greedy generation with and without the naive cache."""
 
 from __future__ import annotations
 
@@ -37,12 +22,12 @@ CKPT = ROOT / "checkpoints" / "tiny_gpt.pt"
 RESULTS = ROOT / "results"
 PROMPT = "ROMEO:\n"
 
-# Chart colors: validated categorical slots 1 and 2 (blue, orange), text inks.
 BLUE, ORANGE = "#257de0", "#f47230"
 TEXT, TEXT2, GRID = "#191919", "#666666", "#e6e6e6"
 
 
 def sync(device: torch.device) -> None:
+    """Wait for queued GPU work, so that timings include it."""
     if device.type == "mps":
         torch.mps.synchronize()
     elif device.type == "cuda":
@@ -66,7 +51,7 @@ def time_call(fn, device: torch.device) -> float:
 
 @torch.no_grad()
 def step_times_uncached(model: TinyGPT, prompt: torch.Tensor, new: int, device) -> list[float]:
-    """Same loop as `generate` (greedy, no crop needed since total <= block_size), timing each step."""
+    """Same loop as `generate` (greedy), timing each step."""
     idx, times = prompt, []
     for _ in range(new):
         sync(device)
@@ -116,13 +101,12 @@ def bench_device(device: torch.device, lengths, warmup: int, repeats: int):
         t_u = statistics.median(time_call(run_u, device) for _ in range(repeats))
         t_c = statistics.median(time_call(run_c, device) for _ in range(repeats))
 
-        # Per-step timings: median over `repeats` runs, step by step.
         per_u = [step_times_uncached(model, prompt, new, device) for _ in range(repeats)]
         per_c_runs = [step_times_cached(model, prompt, new, device) for _ in range(repeats)]
         per_c = [r[0] for r in per_c_runs]
         cache_tokens, cache_bytes = per_c_runs[0][1], per_c_runs[0][2]
         for i in range(new):
-            pos = P + i  # position of the token this step produces
+            pos = P + i
             steps.append(dict(device=device.type, total_len=L, step=i, position=pos, mode="uncached",
                               ms=1000 * statistics.median(r[i] for r in per_u)))
             steps.append(dict(device=device.type, total_len=L, step=i, position=pos, mode="cached",
@@ -179,8 +163,7 @@ def plot_step_time(steps: pd.DataFrame, path: Path) -> None:
         sub = steps[(steps["device"] == dev) & (steps["total_len"] == L)]
         for mode, color in [("uncached", BLUE), ("cached", ORANGE)]:
             s = sub[sub["mode"] == mode]
-            # Skip step 0 (the prefill for "cached", the same prompt pass for "uncached") in the line;
-            # it processes the whole prompt and is not a single-token decode step.
+            # Step 0 processes the whole prompt, so it is not a decode step.
             s = s[s["step"] > 0]
             ax.plot(s["position"], s["ms"], color=color, linewidth=2, label=mode)
             ax.annotate(mode, (s["position"].iloc[-1], s["ms"].iloc[-1]), xytext=(4, 0),

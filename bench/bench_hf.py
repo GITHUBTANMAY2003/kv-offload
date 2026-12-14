@@ -1,38 +1,5 @@
-"""Phase 6 benchmark: Qwen2.5-0.5B with Hugging Face's default cache vs our BlockManager.
-
-Best available device (CUDA, then MPS, then CPU; fp16 except on CPU), batch size 1,
-greedy, 64 new tokens after a long prompt made by repeating a paragraph. Configurations:
-
-* hf_default   Hugging Face's own cache (one-pass prefill)
-* all_gpu      our manager, every block on the GPU
-* offload      our manager, GPU budget = 25% / 50% of the blocks the sequence needs.
-               RAM spill: the rest in RAM. SSD spill: 1 block in RAM, the rest on SSD.
-               LRU, prefetch off and on.
-* H2O          one offload row at 50% (RAM spill, prefetch off). It needs eager attention,
-               so it has its own hf_default row, also with eager attention.
-
-Timings cover decoding only: the clock starts, and the manager's counters are reset, when
-the first new token is out. prefill_s is everything before that. With --rounds N the whole
-list of configurations is run N times and the timings are medians.
-
-  ms_per_token          decode time / (new tokens - 1); _min and _max over the rounds
-  extra_ms_per_token    ms_per_token minus the all_gpu row: the full cost of offloading
-  stall_ms_per_token    the part the manager measured itself waiting for blocks
-  gpu_hit_rate          share of (block, layer) reads that found the block on the GPU
-  moved_mb_per_token    block moves + bypass reads + prefetched slices that were used
-  matches_default       tokens identical to hf_default with the same attention implementation
-
-Outputs: results/phase6_hf.csv, results/phase6_hf.png. Rows from other devices are kept.
-
-    python bench/bench_hf.py [--prompt-lengths 1024 2048] [--block-size 64] [--rounds 1]
-
-For slow disks and short sessions (Colab), both off by default:
-
-  --time-limit S   stop one of our configurations after S seconds and keep what was measured so far.
-                   The `stopped` column says where. No ms_per_token if it stopped before the second new token.
-  --append         keep this device's rows for other prompt lengths, so each length can be its own run
-
-With --redraw, nothing is run: the chart is redrawn from the CSV in --results-dir.
+"""Hugging Face benchmark: Qwen2.5-0.5B with the default cache vs our manager at several GPU budgets.
+Timings cover decoding only; the prefill is reported separately.
 """
 
 from __future__ import annotations
@@ -70,6 +37,7 @@ def best_device() -> torch.device:
 
 
 def sync(device):
+    """Wait for queued GPU work, so that timings include it."""
     if device.type == "cuda":
         torch.cuda.synchronize()
     elif device.type == "mps":
@@ -77,12 +45,15 @@ def sync(device):
 
 
 class TimeLimitReached(Exception):
+    """A configuration used up its --time-limit."""
+
     pass
 
 
 class FirstTokenTimer(BaseStreamer):
-    """generate() calls put() with the prompt, then with each new token. Keeps them, and
-    notes when the first new one arrives."""
+    """Streamer that keeps the tokens and notes when the first new one arrives.
+    The first put() is the prompt, so the second one is the first new token.
+    """
 
     def __init__(self, cache):
         self.cache, self.tokens, self.first = cache, [], None
@@ -125,7 +96,7 @@ def run_once(model, prompt, new, block_size, cfg, time_limit=None):
         sync(model.device)
         t0 = time.perf_counter()
         if cache is not None and time_limit is not None:
-            def check_time(*_):  # runs before every forward pass: each prefill chunk and each new token
+            def check_time(*_):  # runs before every forward pass
                 if time.perf_counter() - t0 > time_limit:
                     raise TimeLimitReached
 
@@ -133,13 +104,13 @@ def run_once(model, prompt, new, block_size, cfg, time_limit=None):
         try:
             out = generate_greedy(model, prompt, new, cache, min_new_tokens=new, streamer=timer)
         except TimeLimitReached:
-            out = torch.cat(timer.tokens)[None]  # the prompt and the new tokens so far
+            out = torch.cat(timer.tokens)[None]
             done = out.shape[1] - prompt.shape[1]
             stopped = f"after {done} new tokens" if done else f"in prefill, at token {cache.get_seq_length()}"
         sync(model.device)
         t1 = time.perf_counter()
         steps = out.shape[1] - prompt.shape[1] - 1  # the first new token comes out of the prefill
-        if steps < 1:  # stopped before any decode step: nothing to report per token
+        if steps < 1:
             return out.cpu(), dict(ms_per_token=math.nan, prefill_s=math.nan, stall_ms_per_token=math.nan,
                                    stopped=stopped, ssd_cache_bypass=cache.manager.ssd.cache_bypass if ssd else "-")
         m = dict(ms_per_token=1000 * (t1 - timer.first) / steps, prefill_s=timer.first - t0, stall_ms_per_token=0.0)
@@ -147,7 +118,7 @@ def run_once(model, prompt, new, block_size, cfg, time_limit=None):
             m["stopped"] = stopped
         if cache is not None:
             mgr, s = cache.manager, cache.manager.stats
-            slices = s.prefetch_hits + s.prefetch_late  # one layer of one block each
+            slices = s.prefetch_hits + s.prefetch_late
             moved = sum(s.moved_bytes.values()) + s.bypass_bytes + slices * mgr.bytes_per_block // mgr.n_layer
             m.update(stall_ms_per_token=1000 * s.total_stall_s / steps, gpu_hit_rate=s.hit_rate,
                      moved_mb_per_token=moved / steps / 1e6, fallbacks=s.fallbacks,
@@ -162,6 +133,7 @@ def run_once(model, prompt, new, block_size, cfg, time_limit=None):
 
 
 def bench(model, tok, lengths, new, block_size, rounds, time_limit=None):
+    """Run every configuration and return one row for each."""
     device = model.device
     ids = tok(TEXT * (max(lengths) // 30 + 1), return_tensors="pt").input_ids.to(device)
     assert ids.shape[1] >= max(lengths), "repeated text is too short"
@@ -196,12 +168,12 @@ def bench(model, tok, lengths, new, block_size, rounds, time_limit=None):
                    new_tokens=new, block_size=block_size, config=name, attention=attn, policy=policy, spill=spill,
                    gpu_budget_pct=pct, needed_blocks=n_blocks, gpu_blocks=gpu, cpu_blocks=cpu, ssd_blocks=ssd,
                    prefetch=prefetch)
-        row |= ms[-1]  # counters are the same in every round; timings become medians
+        row |= ms[-1]
         for k in ("ms_per_token", "prefill_s", "stall_ms_per_token"):
             row[k] = statistics.median(m[k] for m in ms)
         row["ms_per_token_min"] = min(m["ms_per_token"] for m in ms)
         row["ms_per_token_max"] = max(m["ms_per_token"] for m in ms)
-        row["matches_default"] = matches.get((length, n_blocks, cfg))  # None: no new token to compare
+        row["matches_default"] = matches.get((length, n_blocks, cfg))
         rows.append(row)
     for row in rows:
         if row["config"] != "hf_default":
@@ -276,7 +248,7 @@ def main():
     out_dir = args.results_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     csv = out_dir / "phase6_hf.csv"
-    if csv.exists():  # keep the rows of other devices
+    if csv.exists():
         old = pd.read_csv(csv)
         keep = old.device != device.type
         if args.append:

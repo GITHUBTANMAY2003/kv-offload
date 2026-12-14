@@ -1,4 +1,4 @@
-"""Phase 1 tests for the from-scratch tiny GPT (run on CPU for determinism)."""
+"""The tiny GPT, tested on CPU for determinism."""
 
 import torch
 
@@ -35,15 +35,13 @@ def test_causal_mask_future_tokens_do_not_change_past_logits():
     T, V, cut = 12, model.config.vocab_size, 7
     idx = torch.randint(0, V, (1, T))
     changed = idx.clone()
-    changed[0, cut:] = (changed[0, cut:] + 1) % V  # change every token from position `cut` on
+    changed[0, cut:] = (changed[0, cut:] + 1) % V
 
     with torch.no_grad():
         logits_a, _ = model(idx)
         logits_b, _ = model(changed)
 
-    # Positions before `cut` only see unchanged tokens, so their logits must match.
     assert torch.allclose(logits_a[:, :cut], logits_b[:, :cut], atol=1e-6)
-    # Sanity check: the changed positions really do produce different logits.
     assert not torch.allclose(logits_a[:, cut:], logits_b[:, cut:])
 
 
@@ -58,7 +56,6 @@ def test_generate_is_repeatable_with_fixed_seed():
     out_a, out_b = run(123), run(123)
     assert out_a.shape == (1, 31)
     assert torch.equal(out_a, out_b)
-    # Past block_size the sequence is cropped; generation must still work.
     assert out_a.shape[1] > model.config.block_size
 
 

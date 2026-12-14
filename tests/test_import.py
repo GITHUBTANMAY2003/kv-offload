@@ -1,4 +1,4 @@
-"""Placeholder test: the package imports. Real correctness tests come with Phase 1 onwards."""
+"""The package imports."""
 
 
 def test_import_kvoff():

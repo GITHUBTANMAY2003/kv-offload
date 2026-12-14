@@ -1,34 +1,4 @@
-"""Phase 4 benchmark: three-tier KV block manager (GPU / CPU / SSD), LRU vs attention-score (H2O) eviction.
-
-Loads checkpoints/tiny_gpt.pt and generates the full 128-token context
-(prompt "ROMEO:\\n" + 121 new tokens, greedy), i.e. 8 blocks of 16 tokens.
-For each device (CPU, and MPS / CUDA if available) and each policy:
-
-* RAM spill: GPU budget 2, 3, 4, 6, 8 blocks; CPU budget = the other blocks.
-* SSD spill: GPU budget 2, 3, 4, 6; CPU budget 1; SSD = the rest, so blocks
-  must go to disk.
-
-Every move is synchronous (no prefetch yet), so stall time is the wall time
-decoding spent waiting on block moves. Columns:
-
-  ms_per_token       median over repeats, whole generate_offloaded call / new tokens
-  gpu_hit_rate       block reads (per layer) that found the block on the GPU
-  blocks_/bytes_X_to_Y   blocks / bytes moved between each pair of tiers (one run)
-  stall_ms_per_token median stall time / new tokens
-  outputs_match      tokens identical to the uncached `generate` baseline
-  peak_kib_X         most KV memory held on tier X at once (KiB)
-  score_readbacks    host syncs to read the H2O scores back (one run; at most one per forward pass)
-
-A "paged" reference row per device gives generate_paged's ms/token (all on GPU, no manager).
-
-Outputs: results/phase4_offload.csv, results/phase4_hit_rate.png, results/phase4_stall.png
-
-    python bench/bench_offload.py [--config configs/offload_small.yaml] [--devices mps]
-
-With --devices, only those devices are rerun; their rows replace the old ones in
-the existing CSV and the charts are redrawn from the merged table.
-With --redraw, nothing is run: the charts are redrawn from the CSV in --results-dir.
-"""
+"""Offload benchmark: LRU vs H2O eviction at several GPU budgets, spilling to RAM or SSD, without prefetch."""
 
 from __future__ import annotations
 
@@ -56,13 +26,13 @@ TOTAL = 128
 GPU_BUDGETS = [2, 3, 4, 6, 8]
 POLICIES = ["lru", "h2o"]
 
-# Chart colors: categorical slots 1 and 2 (blue, orange) as in the earlier phases; text inks.
 COLORS = {"lru": "#257de0", "h2o": "#f47230"}
 LABELS = {"lru": "LRU", "h2o": "Attention score (H2O)"}
 TEXT, TEXT2, GRID, SURFACE = "#191919", "#666666", "#e6e6e6", "#ffffff"
 
 
 def sync(device: torch.device) -> None:
+    """Wait for queued GPU work, so that timings include it."""
     if device.type == "mps":
         torch.mps.synchronize()
     elif device.type == "cuda":
@@ -85,6 +55,7 @@ def run_configs(n_blocks: int):
 
 
 def bench_device(device, cfg, warmup, repeats):
+    """Run every configuration on one device and return one row for each."""
     model, tok = load_model(device)
     prompt = torch.tensor([tok.encode(PROMPT)], device=device)
     new = TOTAL - prompt.shape[1]
@@ -93,7 +64,6 @@ def bench_device(device, cfg, warmup, repeats):
     base = generate(model, prompt, new, temperature=0).cpu()
 
     rows = []
-    # Reference: Phase 3 paged cache, everything on the GPU, no tier manager.
     times = []
     for i in range(warmup + repeats):
         sync(device)
@@ -238,7 +208,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     df = pd.DataFrame(rows)
     csv = out_dir / "phase4_offload.csv"
-    if args.devices and csv.exists():  # keep the other devices' rows from the previous run
+    if args.devices and csv.exists():
         old = pd.read_csv(csv)
         old = old[~old.device.isin([d.type for d in devices])]
         df = pd.concat([old, df], ignore_index=True)

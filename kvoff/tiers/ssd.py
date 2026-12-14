@@ -1,34 +1,5 @@
-"""Phase 4: SSD tier, KV blocks stored in one preallocated file with a fixed-size slot per block.
-
-Slot i starts at byte i * slot_bytes. Blocks are read and written with plain
-positional file reads and writes (preadv / pwritev) at those offsets; there is
-no memory mapping, so every access is an explicit I/O call.
-
-Bypassing the OS file cache
----------------------------
-Without care, a block written a moment ago is still sitting in the kernel's
-page cache, and "reading it from SSD" really copies it from RAM. To make the
-SSD numbers honest the tier tries, in order:
-
-* macOS:  fcntl(F_NOCACHE, 1) on the file descriptor. Reads and writes then
-          skip the unified buffer cache (most effective with page-aligned
-          offsets, sizes and buffers, which is why slots are padded to 4 KiB
-          and the I/O buffer comes from mmap).
-* Linux:  O_DIRECT (needs the same alignment, and a filesystem that supports
-          it; tmpfs does not). If opening with O_DIRECT fails:
-          posix_fadvise(POSIX_FADV_DONTNEED) after every write (after
-          fdatasync, since only clean pages can be dropped) and after every
-          read.
-* else:   nothing; reads may be served from RAM.
-
-`cache_bypass` says which one is active. The benchmark prints it.
-
-Threads (Phase 5)
------------------
-read() and write() share one I/O buffer and are for the main thread. The
-prefetch worker calls read_layer() with its own buffer from make_io_buffer(),
-so the two never touch the same memory. Positional reads on one descriptor
-are safe from several threads.
+"""SSD tier: KV blocks in one preallocated file, read and written with explicit positional I/O.
+It bypasses the OS file cache where it can, so reads really come from the disk.
 """
 
 from __future__ import annotations
@@ -44,16 +15,18 @@ import torch
 from kvoff.tiers import BlockTier
 
 _ALIGN = 4096
-_F_NOCACHE = 48  # from <sys/fcntl.h> on macOS, in case the fcntl module lacks the name
+_F_NOCACHE = 48  # macOS value, in case the fcntl module lacks the name
 
 
 class SSDTier(BlockTier):
+    """One fixed-size slot per block. `cache_bypass` says which bypass method is active."""
+
     name = "ssd"
 
     def __init__(self, capacity: int, block_shape: tuple[int, ...], dtype: torch.dtype = torch.float32,
                  scratch_dir: str | os.PathLike = "scratch/kv_ssd"):
         super().__init__(capacity, block_shape, dtype)
-        self.slot_bytes = -(-self.bytes_per_block // _ALIGN) * _ALIGN  # pad each slot to 4 KiB
+        self.slot_bytes = -(-self.bytes_per_block // _ALIGN) * _ALIGN  # direct I/O needs 4 KiB aligned sizes
         self.path: Path | None = None
         self.fd: int | None = None
         self.cache_bypass = "none (tier disabled)"
@@ -65,12 +38,11 @@ class SSDTier(BlockTier):
         scratch.mkdir(parents=True, exist_ok=True)
         self.path = scratch / f"kv_blocks_{os.getpid()}_{uuid.uuid4().hex[:8]}.bin"
         self.fd, self.cache_bypass = self._open(self.path)
-        # Page-aligned I/O buffer (anonymous mmap is always page aligned), reused for every read/write.
+        # Direct I/O needs a page-aligned buffer, which mmap always gives.
         self._buf = mmap.mmap(-1, self.slot_bytes)
         self._buf_view = memoryview(self._buf)
         self._preallocate()
 
-    # ------------------------------------------------------------------ #
     def _open(self, path: Path) -> tuple[int, str]:
         flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC
         if sys.platform.startswith("linux") and hasattr(os, "O_DIRECT"):
@@ -108,7 +80,6 @@ class SSDTier(BlockTier):
             os.fdatasync(self.fd)
             os.posix_fadvise(self.fd, off, self.slot_bytes, os.POSIX_FADV_DONTNEED)
 
-    # ------------------------------------------------------------------ #
     def write(self, slot: int, block: torch.Tensor) -> None:
         if slot not in self.used_slots:
             raise RuntimeError(f"ssd slot {slot} is not allocated")
@@ -132,7 +103,7 @@ class SSDTier(BlockTier):
 
     @property
     def layer_bytes(self) -> int:
-        """Bytes of one layer of one block: the (2, H, BS, D) slice at index l of the (L, ...) layout."""
+        """Bytes of one layer of one block."""
         return self.bytes_per_block // self.block_shape[0]
 
     def make_io_buffer(self) -> mmap.mmap:
@@ -140,10 +111,8 @@ class SSDTier(BlockTier):
         return mmap.mmap(-1, max(self.slot_bytes, _ALIGN))
 
     def read_layer(self, slot: int, layer: int, buf: mmap.mmap) -> torch.Tensor:
-        """Read one layer of a block into `buf` (from make_io_buffer); returns a CPU view (2, H, BS, D) of it.
-
-        If a layer's bytes are a multiple of 4 KiB only that layer is read (the slices are contiguous
-        in the slot); otherwise the whole slot is read and sliced, to keep the I/O aligned.
+        """Read one layer of a block into `buf` (from make_io_buffer); returns a CPU view of it.
+        Reads the whole slot if a layer isn't a multiple of 4 KiB, to keep the I/O aligned.
         """
         lb = self.layer_bytes
         view = memoryview(buf)

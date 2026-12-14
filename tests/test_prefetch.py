@@ -1,7 +1,4 @@
-"""Phase 5 tests: async prefetch must never change the output, only when data arrives.
-
-Same small random model as test_offload.py (3 layers, 128-token context, 8 blocks of 16 tokens).
-"""
+"""Prefetching must never change the output, only when the data arrives."""
 
 import threading
 import time
@@ -42,7 +39,6 @@ def prefetch_threads():
     return [t for t in threading.enumerate() if t.name == "kvoff-prefetch"]
 
 
-# 1. Prefetch on: exact match for both policies, RAM and SSD spill, CPU and MPS.
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("spill", SPILLS)
 @pytest.mark.parametrize("policy", POLICIES)
@@ -82,8 +78,7 @@ def test_prefetch_with_tiny_staging_falls_back_and_still_matches(tmp_path):
     assert torch.equal(got, expected)
 
 
-# 2. Prefetch off: identical behaviour and stats to Phase 4.
-# Golden numbers produced by the Phase 4 commit's BlockManager on this exact model, prompt and tiers.
+# Golden numbers from the manager without prefetch, for this exact model, prompt and tiers.
 PHASE4_GOLDEN = {
     'lru-3-5-0': {'blocks_cpu_to_gpu': 1179, 'blocks_gpu_to_cpu': 1184, 'hits_gpu': 507, 'misses_cpu': 1179, 'misses_ssd': 0, 'bypass_reads': 0, 'reads': 1686, 'peak_blocks_gpu': 3, 'peak_blocks_cpu': 5, 'peak_blocks_ssd': 0},
     'lru-3-1-4': {'blocks_cpu_to_gpu': 144, 'blocks_cpu_to_ssd': 1039, 'blocks_gpu_to_cpu': 1184, 'blocks_ssd_to_gpu': 1035, 'hits_gpu': 507, 'misses_cpu': 144, 'misses_ssd': 1035, 'bypass_reads': 0, 'reads': 1686, 'peak_blocks_gpu': 3, 'peak_blocks_cpu': 1, 'peak_blocks_ssd': 4},
@@ -118,12 +113,8 @@ def test_prefetch_off_reproduces_phase4_stats(case, tmp_path):
     assert d["total_stall_s"] == d["stall_s"]
 
 
-# 3. A block moved after its prefetch was queued, or changed after it was copied: stale data is never used.
 def test_block_moved_after_queueing_is_read_from_its_new_place(tmp_path):
-    """The policy moves queued blocks CPU -> SSD and the old CPU slot is filled with NaN.
-
-    If the worker read the location recorded at queue time it would stage NaNs and the output would break.
-    """
+    """The worker must look a queued block up again: after the move, its old slot is filled with NaN."""
     model = make_model()
     prompt = rand_prompt(model, 7, seed=5)
     expected = generate(model, prompt, 121, temperature=0)
@@ -141,8 +132,8 @@ def test_block_moved_after_queueing_is_read_from_its_new_place(tmp_path):
                     if (lay == layer and key not in mgr._inflight and loc.tier == "cpu"
                             and mgr.ssd.num_free > 0 and e.state == "queued"):
                         old = loc.slot
-                        mgr._move(key, "ssd")  # what an eviction cascade would do
-                        mgr.cpu.storage[old].fill_(float("nan"))  # the old place now holds garbage
+                        mgr._move(key, "ssd")
+                        mgr.cpu.storage[old].fill_(float("nan"))
                         moved.append(key)
 
         pf.schedule = schedule_then_move
@@ -167,7 +158,7 @@ def test_staged_copy_of_changed_block_is_discarded(tmp_path):
             pf.wait_idle()
             for (key, lay), e in list(pf.entries.items()):
                 if lay == layer and e.state == "ready" and len(poisoned) < 40:
-                    mgr.seqs[key[0]].table[key[1]].version = mgr._next_gen()  # "the bytes changed"
+                    mgr.seqs[key[0]].table[key[1]].version = mgr._next_gen()
                     pf.dev_bufs[e.slot].fill_(float("nan"))
                     poisoned.append(key)
 
@@ -198,7 +189,6 @@ def test_in_flight_block_is_never_chosen_as_victim(tmp_path):
         assert not violations
 
 
-# 4. A slow worker: prefetches arrive late, output still exact.
 @pytest.mark.parametrize("device", DEVICES)
 def test_slow_worker_late_prefetches_still_exact(device, tmp_path):
     model = make_model(device=device)
@@ -213,7 +203,6 @@ def test_slow_worker_late_prefetches_still_exact(device, tmp_path):
     assert torch.equal(got.cpu(), expected.cpu())
 
 
-# 5. An exception inside the worker reaches the main thread.
 def test_worker_exception_reaches_main_thread(tmp_path):
     model = make_model()
     prompt = rand_prompt(model, 7, seed=9)
@@ -230,7 +219,6 @@ def test_worker_exception_reaches_main_thread(tmp_path):
     assert not prefetch_threads()
 
 
-# 6. The worker thread is gone after close: no leaked threads.
 def test_worker_thread_stops_on_close(tmp_path):
     model = make_model()
     prompt = rand_prompt(model, 7, seed=10)
@@ -242,7 +230,7 @@ def test_worker_thread_stops_on_close(tmp_path):
     mgr.close()
     assert not thread.is_alive() and mgr.prefetcher is None
     assert len(prefetch_threads()) == before
-    mgr.close()  # closing twice is fine
+    mgr.close()
 
 
 def test_generate_prefetch_switch_restores_setting(tmp_path):
@@ -267,7 +255,6 @@ def test_from_config_reads_prefetch_flag(tmp_path):
     assert not prefetch_threads()
 
 
-# 7. Block table invariants hold after a long run with prefetch on.
 @pytest.mark.parametrize("policy", POLICIES)
 def test_invariants_hold_with_prefetch_and_interleaved_sequences(policy, tmp_path):
     model = make_model()
@@ -304,7 +291,6 @@ def test_invariants_hold_with_prefetch_and_interleaved_sequences(policy, tmp_pat
         assert all(mgr.tiers[t].num_used == 0 for t in mgr.tiers)
 
 
-# 8. Eviction blocked only by in-flight copies: wait for them (outside the lock) and retry, never fail.
 def slow_down_copies(mgr, seconds=0.003):
     """Sleep inside the copy, i.e. while the block is pinned (delay_s sleeps before the pin)."""
     real = mgr.prefetcher._copy
@@ -338,10 +324,7 @@ def run_with_deadline(fn, seconds=60):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("policy", POLICIES)
 def test_new_block_waits_for_pinned_victim(policy, device, tmp_path):
-    """GPU full, CPU tier's only block pinned by a slow copy, SSD has room.
-
-    Regression: this raised "cannot place a new KV block" although the pin was about to go away.
-    """
+    """GPU full and the CPU tier's only block pinned by a slow copy: wait for the pin, don't fail."""
     model = make_model(device=device)
     prompt = rand_prompt(model, 7, seed=12, device=device)
     expected = generate(model, prompt, 121, temperature=0)

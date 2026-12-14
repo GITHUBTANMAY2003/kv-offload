@@ -1,19 +1,5 @@
-"""Phase 6 tests: Qwen2.5-0.5B on our BlockManager.
-
-Two separate questions:
-
-* Does offloading change anything? Compare with our own cache with every block on the GPU: same block
-  size, same prefill chunks. Offloading only copies bytes, so tokens *and* logits must be bit-identical,
-  in fp16 too.
-* Is our cache right at all? Compare with Hugging Face's default cache, but only where rounding cannot
-  change the answer. We prefill the prompt block by block; Hugging Face does it in one pass. Same maths,
-  but the matrices have other shapes, so fp16 results differ in the last bits (logits by up to about
-  0.1), enough to flip a close greedy choice: this happened on a T4, between two tokens 0.05 apart. So
-  either Hugging Face's cache gets the same prefill chunks, or both run in float32 (logits differ by
-  about 0.0001).
-
-Skipped if transformers is missing or the model is not already downloaded. To download it once:
-    hf download Qwen/Qwen2.5-0.5B
+"""Qwen2.5-0.5B on our BlockManager: offloading must be bit-identical to everything on the GPU.
+Hugging Face's cache is compared only where fp16 rounding can't flip a token: same prefill chunks, or float32.
 """
 
 import pytest
@@ -43,7 +29,7 @@ def load(attention, dtype=torch.float32 if DEVICE == "cpu" else torch.float16):
 
 
 def run(model, prompt, gpu, cpu=0, ssd=0, **options):
-    """Generate with our cache. Returns (tokens, logits of every new token, manager stats)."""
+    """Generate with our cache. Returns (tokens, logits, manager stats)."""
     with OffloadedCache(model, gpu, cpu, ssd, block_size=BS, **options) as cache:
         out = generate_greedy(model, prompt, NEW, cache, return_dict_in_generate=True, output_logits=True)
         return out.sequences, torch.stack(out.logits), cache.manager.stats
@@ -85,7 +71,6 @@ def all_on_gpu(model, prompt, n_blocks):
     return result
 
 
-# 1. Our cache is right: everything on the GPU against Hugging Face's default cache.
 def test_all_on_gpu_matches_default_cache_with_same_prefill_chunks(model, prompt, n_blocks):
     expected = generate_greedy(model, prompt, NEW, prefill_chunk_size=BS)
     got, stats = generate_hf_offloaded(model, prompt, NEW, gpu_blocks=n_blocks, block_size=BS)
@@ -101,7 +86,6 @@ def test_all_on_gpu_matches_default_cache_in_float32(prompt, n_blocks, attention
     assert torch.equal(got, expected)
 
 
-# 2. Small GPU budget, the rest in RAM: identical to everything on the GPU.
 @pytest.mark.parametrize("prefetch", [False, True])
 def test_ram_spill_is_identical_to_all_on_gpu(model, prompt, all_on_gpu, n_blocks, prefetch):
     got = run(model, prompt, gpu=2, cpu=n_blocks - 2, policy="lru", prefetch=prefetch)
@@ -111,7 +95,6 @@ def test_ram_spill_is_identical_to_all_on_gpu(model, prompt, all_on_gpu, n_block
     assert (stats.prefetch_hits + stats.prefetch_late > 0) == prefetch
 
 
-# 3. Small GPU budget, one block in RAM, the rest on SSD: identical to everything on the GPU.
 @pytest.mark.parametrize("prefetch", [False, True])
 def test_ssd_spill_is_identical_to_all_on_gpu(model, prompt, all_on_gpu, n_blocks, prefetch, tmp_path):
     got = run(model, prompt, gpu=2, cpu=1, ssd=n_blocks - 3, policy="lru", prefetch=prefetch, scratch_dir=tmp_path)
@@ -120,7 +103,6 @@ def test_ssd_spill_is_identical_to_all_on_gpu(model, prompt, all_on_gpu, n_block
     assert not list(tmp_path.iterdir()), "the SSD file is deleted at the end"
 
 
-# 4. Cache size: 2 (K and V) x layers x key/value heads x head size x bytes per element.
 def test_bytes_per_token_matches_the_formula(model, prompt, n_blocks):
     cfg = model.config
     head_size = cfg.hidden_size // cfg.num_attention_heads
@@ -133,7 +115,6 @@ def test_bytes_per_token_matches_the_formula(model, prompt, n_blocks):
         assert cache.get_seq_length() == prompt.shape[1] + NEW - 1  # the last new token is never fed back
 
 
-# 5. The h2o policy: needs eager attention, changes nothing in the output, and really receives scores.
 def test_h2o_is_identical_to_all_on_gpu_with_eager_attention(model, prompt, n_blocks):
     with pytest.raises(ValueError, match="eager"):
         OffloadedCache(model, gpu_blocks=2, cpu_blocks=n_blocks - 2, policy="h2o")

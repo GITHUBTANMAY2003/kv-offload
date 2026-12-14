@@ -1,15 +1,4 @@
-"""Phase 2: a naive per-layer K/V store that grows each decode step.
-
-During decoding, every new token needs the keys and values of all earlier
-tokens. Instead of recomputing them each step, we keep them here, one entry
-per layer, and append the new token's K and V along the tokens axis.
-
-"Naive" because appending uses torch.cat, which allocates a new tensor and
-copies the whole history every step. Phase 3 replaces this with fixed-size
-blocks in a preallocated pool.
-
-Shape legend: B = batch, H = heads, T = tokens, D = head size.
-"""
+"""Naive KV cache: one key and one value tensor per layer, growing with every token."""
 
 from __future__ import annotations
 
@@ -27,16 +16,12 @@ class KVCache:
     def update(
         self, layer_idx: int, k_new: torch.Tensor, v_new: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Append new keys/values for one layer and return that layer's full K and V.
-
-        k_new, v_new: (B, H, T_new, D)
-        returns:      (B, H, T_past + T_new, D) each
-        """
+        """Append new K/V for one layer and return that layer's full K and V."""
         if self.keys[layer_idx] is None:
             self.keys[layer_idx] = k_new
             self.values[layer_idx] = v_new
         else:
-            self.keys[layer_idx] = torch.cat([self.keys[layer_idx], k_new], dim=2)  # along T
+            self.keys[layer_idx] = torch.cat([self.keys[layer_idx], k_new], dim=2)
             self.values[layer_idx] = torch.cat([self.values[layer_idx], v_new], dim=2)
         return self.keys[layer_idx], self.values[layer_idx]
 
