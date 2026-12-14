@@ -1,0 +1,37 @@
+device,dtype,prompt_tokens,new_tokens,block_size,config,attention,policy,spill,gpu_budget_pct,needed_blocks,gpu_blocks,cpu_blocks,ssd_blocks,prefetch,ms_per_token,prefill_s,stall_ms_per_token,stopped,ms_per_token_min,ms_per_token_max,matches_default,gpu_hit_rate,moved_mb_per_token,fallbacks,gpu_cache_mb,ssd_cache_bypass,extra_ms_per_token
+cuda,float16,2048,64,64,hf_default,sdpa,-,none,100,33,0,0,0,False,34.6556,0.1650,0.0000,,34.6556,34.6556,True,,,,,,
+cuda,float16,2048,64,64,all_gpu,sdpa,lru,none,100,33,33,0,0,False,35.9023,1.2268,0.0000,,35.9023,35.9023,True,1.0000,0.0000,0.0000,25.9523,-,0.0000
+cuda,float16,2048,64,64,offload,sdpa,lru,ram,25,33,8,25,0,False,571.6229,4.6419,380.8620,,571.6229,571.6229,True,0.0303,1207.9720,0.0000,6.2915,-,535.7205
+cuda,float16,2048,64,64,offload,sdpa,lru,ram,25,33,8,25,0,True,174.9584,3.2196,2.5678,,174.9584,174.9584,True,0.2424,19.6733,0.0000,7.9299,-,139.0561
+cuda,float16,2048,64,64,offload,sdpa,lru,ssd,25,33,8,1,24,False,1321.5207,18.2737,1047.3894,,1321.5207,1321.5207,True,0.0303,1811.9643,0.0000,6.2915,O_DIRECT (Linux),1285.6183
+cuda,float16,2048,64,64,offload,sdpa,lru,ssd,25,33,8,1,24,True,260.6874,3.9606,50.5928,,260.6874,260.6874,True,0.2424,19.6858,0.0000,7.9299,O_DIRECT (Linux),224.7851
+cuda,float16,2048,64,64,offload,sdpa,lru,ram,50,33,16,17,0,False,610.2501,4.7393,399.0582,,610.2501,610.2501,True,0.0303,1207.9720,0.0000,12.5829,-,574.3478
+cuda,float16,2048,64,64,offload,sdpa,lru,ram,50,33,16,17,0,True,140.2051,2.2391,1.7051,,140.2051,140.2051,True,0.4848,13.3818,0.0000,13.6970,-,104.3027
+cuda,float16,2048,64,64,offload,sdpa,lru,ssd,50,33,16,1,16,False,1295.1943,15.0678,1022.3372,,1295.1943,1295.1943,True,0.0303,1811.9643,0.0000,12.5829,O_DIRECT (Linux),1259.2920
+cuda,float16,2048,64,64,offload,sdpa,lru,ssd,50,33,16,1,16,True,190.6148,2.6552,7.9269,,190.6148,190.6148,True,0.4848,13.3943,0.0000,13.6970,O_DIRECT (Linux),154.7125
+cuda,float16,2048,64,64,hf_default,eager,-,none,100,33,0,0,0,False,38.2308,0.3276,0.0000,,38.2308,38.2308,True,,,,,,
+cuda,float16,2048,64,64,offload,eager,h2o,ram,50,33,16,17,0,False,380.0426,2.9991,223.7302,,380.0426,380.0426,True,0.4545,679.4897,0.0000,12.5829,-,344.1402
+cuda,float16,4096,64,64,hf_default,sdpa,-,none,100,65,0,0,0,False,31.0078,0.3078,0.0000,,31.0078,31.0078,True,,,,,,
+cuda,float16,4096,64,64,all_gpu,sdpa,lru,none,100,65,65,0,0,False,39.0214,3.1920,0.0000,,39.0214,39.0214,True,1.0000,0.0000,0.0000,51.1181,-,0.0000
+cuda,float16,4096,64,64,offload,sdpa,lru,ram,25,65,16,49,0,False,1144.5276,17.1627,771.6132,after 39 new tokens,1144.5276,1144.5276,True,0.0154,2415.9398,0.0000,12.5829,-,1105.5063
+cuda,float16,4096,64,64,offload,sdpa,lru,ram,25,65,16,49,0,True,307.8234,10.3642,4.6223,,307.8234,307.8234,True,0.2462,38.5477,0.0000,15.7942,-,268.8020
+cuda,float16,4096,64,64,offload,sdpa,lru,ssd,25,65,16,1,48,False,,,,"in prefill, at token 3776",,,,,,,,O_DIRECT (Linux),
+cuda,float16,4096,64,64,offload,sdpa,lru,ssd,25,65,16,1,48,True,469.0818,13.7287,166.6865,,469.0818,469.0818,True,0.2462,38.5601,0.0000,15.7942,O_DIRECT (Linux),430.0605
+cuda,float16,4096,64,64,offload,sdpa,lru,ram,50,65,32,33,0,False,1193.0913,15.2994,790.1487,after 39 new tokens,1193.0913,1193.0913,True,0.0154,2415.9398,0.0000,25.1658,-,1154.0700
+cuda,float16,4096,64,64,offload,sdpa,lru,ram,50,65,32,33,0,True,234.8746,5.7618,3.1991,,234.8746,234.8746,True,0.4923,25.9647,0.0000,27.3285,-,195.8532
+cuda,float16,4096,64,64,offload,sdpa,lru,ssd,50,65,32,1,32,False,2624.3417,57.6796,2116.0046,after 2 new tokens,2624.3417,2624.3417,True,0.0154,3625.4515,0.0000,25.1658,O_DIRECT (Linux),2585.3203
+cuda,float16,4096,64,64,offload,sdpa,lru,ssd,50,65,32,1,32,True,342.4820,8.0980,70.4917,,342.4820,342.4820,True,0.4923,25.9772,0.0000,27.3285,O_DIRECT (Linux),303.4606
+cuda,float16,4096,64,64,hf_default,eager,-,none,100,65,0,0,0,False,38.8224,1.0818,0.0000,,38.8224,38.8224,True,,,,,,
+cuda,float16,4096,64,64,offload,eager,h2o,ram,50,65,32,33,0,False,704.6053,8.2077,424.5434,,704.6053,704.6053,True,0.4769,1283.4695,0.0000,25.1658,-,665.5839
+cuda,float16,8192,64,64,hf_default,sdpa,-,none,100,129,0,0,0,False,30.8175,0.7286,0.0000,,30.8175,30.8175,True,,,,,,
+cuda,float16,8192,64,64,all_gpu,sdpa,lru,none,100,129,129,0,0,False,49.1233,5.0119,0.0000,,49.1233,49.1233,True,1.0000,0.0000,0.0000,101.4497,-,0.0000
+cuda,float16,8192,64,64,offload,sdpa,lru,ram,25,129,32,97,0,False,,,,"in prefill, at token 7872",,,,,,,,-,
+cuda,float16,8192,64,64,offload,sdpa,lru,ram,25,129,32,97,0,True,569.0097,31.5294,9.4388,after 52 new tokens,569.0097,569.0097,True,0.2481,76.2993,0.0000,31.5228,-,519.8864
+cuda,float16,8192,64,64,offload,sdpa,lru,ssd,25,129,32,1,96,False,,,,"in prefill, at token 4224",,,,,,,,O_DIRECT (Linux),
+cuda,float16,8192,64,64,offload,sdpa,lru,ssd,25,129,32,1,96,True,923.7359,49.4505,399.6063,after 13 new tokens,923.7359,923.7359,True,0.2481,76.4150,0.0000,31.5228,O_DIRECT (Linux),874.6127
+cuda,float16,8192,64,64,offload,sdpa,lru,ram,50,129,64,65,0,False,2815.2457,57.7720,1717.8897,after 2 new tokens,2815.2457,2815.2457,True,0.0078,4832.6246,0.0000,50.3316,-,2766.1224
+cuda,float16,8192,64,64,offload,sdpa,lru,ram,50,129,64,65,0,True,426.4021,18.6316,6.2513,,426.4021,426.4021,True,0.4961,51.1306,0.0000,54.5915,-,377.2788
+cuda,float16,8192,64,64,offload,sdpa,lru,ssd,50,129,64,1,64,False,,,,"in prefill, at token 5504",,,,,,,,O_DIRECT (Linux),
+cuda,float16,8192,64,64,offload,sdpa,lru,ssd,50,129,64,1,64,True,654.1639,26.2623,197.9668,after 53 new tokens,654.1639,654.1639,True,0.4961,51.1483,0.0000,54.5915,O_DIRECT (Linux),605.0406
+cuda,float16,8192,64,64,hf_default,eager,-,none,100,129,0,0,0,False,41.0656,3.5757,0.0000,,41.0656,41.0656,True,,,,,,
+cuda,float16,8192,64,64,offload,eager,h2o,ram,50,129,64,65,0,False,1378.9149,27.1729,811.9507,after 25 new tokens,1378.9149,1378.9149,True,0.4884,2491.4493,0.0000,50.3316,-,1329.7916

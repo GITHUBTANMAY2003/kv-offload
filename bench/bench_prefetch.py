@@ -29,6 +29,7 @@ Outputs: results/phase5_prefetch.csv, results/phase5_stall.png, results/phase5_b
 
 With --devices, only those devices are rerun; their rows replace the old ones in
 the existing CSV and the charts are redrawn from the merged table.
+With --redraw, nothing is run: the charts are redrawn from the CSV in --results-dir.
 """
 
 from __future__ import annotations
@@ -202,10 +203,11 @@ def plot_stall(df, path):
             _style(ax, f"{dev.upper()}, {label}", "stall (ms per token)", xlabel=(r == len(devices) - 1))
             ax.set_xticks(GPU_BUDGETS)
             ax.set_ylim(bottom=0)
-    axes[0][0].legend(frameon=False, labelcolor=TEXT, fontsize=8, loc="upper right")
     fig.suptitle("Stall per token: synchronous misses (prefetch off) vs async prefetch (on)", color=TEXT,
                  fontsize=12, x=0.01, ha="left")
-    fig.tight_layout()
+    fig.legend(*axes[0][0].get_legend_handles_labels(), ncol=4, frameon=False, labelcolor=TEXT, fontsize=8,
+               loc="upper left", bbox_to_anchor=(0.005, 1 - 0.3 / fig.get_figheight()))  # above the plots, off the lines
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.35 / fig.get_figheight()))
     fig.savefig(path, dpi=150, facecolor=SURFACE)
     plt.close(fig)
 
@@ -243,6 +245,11 @@ def plot_breakdown(df, path):
     plt.close(fig)
 
 
+def draw(df, out_dir):
+    plot_stall(df, out_dir / "phase5_stall.png")
+    plot_breakdown(df, out_dir / "phase5_breakdown.png")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", default=str(ROOT / "configs" / "offload_small.yaml"))
@@ -250,7 +257,11 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--devices", nargs="+")
     parser.add_argument("--results-dir", type=Path, default=RESULTS, help="folder for the CSV and charts")
+    parser.add_argument("--redraw", action="store_true", help="only redraw the charts from the CSV in --results-dir")
     args = parser.parse_args()
+    if args.redraw:
+        draw(pd.read_csv(args.results_dir / "phase5_prefetch.csv"), args.results_dir)
+        return
     if not CKPT.exists():
         raise SystemExit(f"{CKPT.relative_to(ROOT)} not found: run scripts/train_tiny.py first")
     cfg = yaml.safe_load(Path(args.config).read_text())
@@ -279,8 +290,7 @@ def main():
         order = {"cpu": 0, "mps": 1, "cuda": 2}
         df = df.sort_values("device", key=lambda c: c.map(order), kind="stable").reset_index(drop=True)
     df.to_csv(csv, index=False, float_format="%.4f")
-    plot_stall(df, out_dir / "phase5_stall.png")
-    plot_breakdown(df, out_dir / "phase5_breakdown.png")
+    draw(df, out_dir)
 
     pd.set_option("display.width", 250)
     pd.set_option("display.max_columns", 30)

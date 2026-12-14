@@ -27,6 +27,7 @@ Outputs: results/phase4_offload.csv, results/phase4_hit_rate.png, results/phase4
 
 With --devices, only those devices are rerun; their rows replace the old ones in
 the existing CSV and the charts are redrawn from the merged table.
+With --redraw, nothing is run: the charts are redrawn from the CSV in --results-dir.
 """
 
 from __future__ import annotations
@@ -163,8 +164,8 @@ def _plot_policy_lines(ax, df, column, scale=1.0, ssd_line=True):
         c = COLORS[policy]
         ax.plot(ram.gpu_blocks, ram[column] * scale, color=c, linewidth=2, marker="o", markersize=7,
                 markeredgecolor=SURFACE, markeredgewidth=2, label=f"{LABELS[policy]}, spill to CPU", zorder=3)
-        ax.plot(ssd.gpu_blocks, ssd[column] * scale, color=c, linewidth=1.5 if ssd_line else 0,
-                linestyle=(0, (4, 3)), marker="s",
+        ax.plot(ssd.gpu_blocks, ssd[column] * scale, color=c, linewidth=1.5,
+                linestyle=(0, (4, 3)) if ssd_line else "none", marker="s",  # a 0-width dash crashes matplotlib 3.10
                 markersize=8 if ssd_line else 13, markerfacecolor="none", markeredgecolor=c, markeredgewidth=2,
                 label=f"{LABELS[policy]}, spill to SSD (CPU = 1 block)", zorder=3)
 
@@ -198,6 +199,12 @@ def plot_stall(df, path):
     plt.close(fig)
 
 
+def draw(df, out_dir):
+    runs = df[df.policy != "paged"]
+    plot_hit_rate(runs, out_dir / "phase4_hit_rate.png")
+    plot_stall(runs, out_dir / "phase4_stall.png")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", default=str(ROOT / "configs" / "offload_small.yaml"))
@@ -205,7 +212,11 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--devices", nargs="+", help="only rerun these devices (cpu, mps, cuda) and merge")
     parser.add_argument("--results-dir", type=Path, default=RESULTS, help="folder for the CSV and charts")
+    parser.add_argument("--redraw", action="store_true", help="only redraw the charts from the CSV in --results-dir")
     args = parser.parse_args()
+    if args.redraw:
+        draw(pd.read_csv(args.results_dir / "phase4_offload.csv"), args.results_dir)
+        return
     if not CKPT.exists():
         raise SystemExit(f"{CKPT.relative_to(ROOT)} not found: run scripts/train_tiny.py first")
     cfg = yaml.safe_load(Path(args.config).read_text())
@@ -234,9 +245,7 @@ def main() -> None:
         order = {"cpu": 0, "mps": 1, "cuda": 2}
         df = df.sort_values("device", key=lambda c: c.map(order), kind="stable").reset_index(drop=True)
     df.to_csv(csv, index=False, float_format="%.4f")
-    runs = df[df.policy != "paged"]
-    plot_hit_rate(runs, out_dir / "phase4_hit_rate.png")
-    plot_stall(runs, out_dir / "phase4_stall.png")
+    draw(df, out_dir)
 
     pd.set_option("display.width", 250)
     pd.set_option("display.max_columns", 40)

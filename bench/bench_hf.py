@@ -31,6 +31,8 @@ For slow disks and short sessions (Colab), both off by default:
   --time-limit S   stop one of our configurations after S seconds and keep what was measured so far.
                    The `stopped` column says where. No ms_per_token if it stopped before the second new token.
   --append         keep this device's rows for other prompt lengths, so each length can be its own run
+
+With --redraw, nothing is run: the chart is redrawn from the CSV in --results-dir.
 """
 
 from __future__ import annotations
@@ -258,7 +260,11 @@ def main():
     parser.add_argument("--time-limit", type=float, help="seconds per configuration of ours (default: none)")
     parser.add_argument("--append", action="store_true", help="keep this device's rows for other prompt lengths")
     parser.add_argument("--results-dir", type=Path, default=RESULTS, help="folder for the CSV and charts")
+    parser.add_argument("--redraw", action="store_true", help="only redraw the charts from the CSV in --results-dir")
     args = parser.parse_args()
+    if args.redraw:
+        plot(pd.read_csv(args.results_dir / "phase6_hf.csv"), args.results_dir / "phase6_hf.png")
+        return
 
     device = best_device()
     dtype = torch.float32 if device.type == "cpu" else torch.float16

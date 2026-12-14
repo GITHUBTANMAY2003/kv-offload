@@ -1,0 +1,44 @@
+......F................................................................. [ 55%]
+.........................................................                [100%]
+=================================== FAILURES ===================================
+_____________ test_h2o_matches_default_cache_with_eager_attention ______________
+
+model = Qwen2ForCausalLM(
+  (model): Qwen2Model(
+    (embed_tokens): Embedding(151936, 896)
+    (layers): ModuleList(
+      (0...6)
+    (rotary_emb): Qwen2RotaryEmbedding()
+  )
+  (lm_head): Linear(in_features=896, out_features=151936, bias=False)
+)
+prompt = tensor([[  785,   326, 57909, 53416, 44419,   279, 31149,  1449, 11458,   311,
+          3100,   279, 27962,    13,  3...   264,  8284,   594, 23915,  3697,   311,
+          9702,  1435,    11,   323,   279, 53416,  1053]], device='cuda:0')
+n_blocks = 6
+
+    def test_h2o_matches_default_cache_with_eager_attention(model, prompt, n_blocks):
+        with pytest.raises(ValueError, match="eager"):
+            OffloadedCache(model, gpu_blocks=2, cpu_blocks=n_blocks - 2, policy="h2o")
+        eager = load("eager")
+        expected = generate_greedy(eager, prompt, NEW)
+        with OffloadedCache(eager, gpu_blocks=3, cpu_blocks=n_blocks - 3, policy="h2o", block_size=BS) as cache:
+            got = generate_greedy(eager, prompt, NEW, cache)
+            scores = cache.manager.policy.scores
+            assert cache.manager.stats.misses > 0
+            assert any(s > 0 for s in scores.values()), "no attention weights reached the policy"
+>       assert torch.equal(got, expected)
+E       AssertionError: assert False
+E        +  where False = <built-in method equal of type object at 0x78330fbf14e0>(tensor([[  785,   326, 57909, 53416, 44419,   279, 31149,  1449, 11458,   311,\n          3100,   279, 27962,    13,  3... 311,\n           653,    11,   323,   358,   614,  2814,   432,  1632,  1189,   576,\n         23915]], device='cuda:0'), tensor([[  785,   326, 57909, 53416, 44419,   279, 31149,  1449, 11458,   311,\n          3100,   279, 27962,    13,  3...2814,\n           304,  1449,  1008,  3200,    11,   714,   419,   882,   358,  1521,\n           432]], device='cuda:0'))
+E        +    where <built-in method equal of type object at 0x78330fbf14e0> = torch.equal
+
+tests/test_hf_cache.py:108: AssertionError
+----------------------------- Captured stderr call -----------------------------
+Loading weights:   0%|          | 0/290 [00:00<?, ?it/s]Loading weights:   0%|          | 1/290 [00:00<02:15,  2.13it/s]Loading weights:  55%|█████▍    | 159/290 [00:00<00:00, 364.28it/s]Loading weights:  85%|████████▌ | 247/290 [00:00<00:00, 402.52it/s]Loading weights: 100%|██████████| 290/290 [00:00<00:00, 343.96it/s]
+============================= slowest 5 durations ==============================
+7.19s setup    tests/test_hf_cache.py::test_all_on_gpu_matches_default_cache
+4.61s call     tests/test_hf_cache.py::test_h2o_matches_default_cache_with_eager_attention
+3.96s call     tests/test_prefetch.py::test_new_block_waits_for_pinned_victim[h2o-cuda]
+3.86s call     tests/test_prefetch.py::test_new_block_waits_for_pinned_victim[lru-cpu]
+3.81s call     tests/test_prefetch.py::test_new_block_waits_for_pinned_victim[lru-cuda]
+1 failed, 128 passed in 113.22s (0:01:53)

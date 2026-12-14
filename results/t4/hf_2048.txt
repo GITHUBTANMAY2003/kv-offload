@@ -1,0 +1,32 @@
+Loading weights:   0%|          | 0/290 [00:00<?, ?it/s]Loading weights:   0%|          | 1/290 [00:00<01:32,  3.12it/s]Loading weights:  43%|████▎     | 125/290 [00:00<00:00, 383.88it/s]Loading weights:  68%|██████▊   | 198/290 [00:00<00:00, 425.68it/s]Loading weights:  90%|████████▉ | 260/290 [00:00<00:00, 444.01it/s]Loading weights: 100%|██████████| 290/290 [00:00<00:00, 388.04it/s]
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Qwen/Qwen2.5-0.5B on cuda, torch.float16, 64 tokens per block, 1 rounds
+  round 1 T=2048 hf_default sdpa none 100% prefetch=False: 34.7 ms/token, stall 0.0, prefill 0.2 s, match True
+  round 1 T=2048 all_gpu sdpa none 100% prefetch=False: 35.9 ms/token, stall 0.0, prefill 1.2 s, match True
+  round 1 T=2048 offload sdpa ram 25% prefetch=False: 571.6 ms/token, stall 380.9, prefill 4.6 s, match True
+  round 1 T=2048 offload sdpa ram 25% prefetch=True: 175.0 ms/token, stall 2.6, prefill 3.2 s, match True
+  round 1 T=2048 offload sdpa ssd 25% prefetch=False: 1321.5 ms/token, stall 1047.4, prefill 18.3 s, match True
+  round 1 T=2048 offload sdpa ssd 25% prefetch=True: 260.7 ms/token, stall 50.6, prefill 4.0 s, match True
+  round 1 T=2048 offload sdpa ram 50% prefetch=False: 610.3 ms/token, stall 399.1, prefill 4.7 s, match True
+  round 1 T=2048 offload sdpa ram 50% prefetch=True: 140.2 ms/token, stall 1.7, prefill 2.2 s, match True
+  round 1 T=2048 offload sdpa ssd 50% prefetch=False: 1295.2 ms/token, stall 1022.3, prefill 15.1 s, match True
+  round 1 T=2048 offload sdpa ssd 50% prefetch=True: 190.6 ms/token, stall 7.9, prefill 2.7 s, match True
+  round 1 T=2048 hf_default eager none 100% prefetch=False: 38.2 ms/token, stall 0.0, prefill 0.3 s, match True
+  round 1 T=2048 offload eager ram 50% prefetch=False: 380.0 ms/token, stall 223.7, prefill 3.0 s, match True
+
+device  prompt_tokens     config attention policy spill  gpu_budget_pct  gpu_blocks  prefetch  ms_per_token  ms_per_token_min  ms_per_token_max  extra_ms_per_token  stall_ms_per_token  gpu_hit_rate  moved_mb_per_token  gpu_cache_mb  prefill_s  matches_default ssd_cache_bypass stopped
+  cuda           2048 hf_default      sdpa      -  none             100           0     False         34.66             34.66             34.66                   -                0.00             -                   -             -       0.16             True                -        
+  cuda           2048    all_gpu      sdpa    lru  none             100          33     False         35.90             35.90             35.90                0.00                0.00          1.00                0.00         25.95       1.23             True                -        
+  cuda           2048    offload      sdpa    lru   ram              25           8     False        571.62            571.62            571.62              535.72              380.86          0.03             1207.97          6.29       4.64             True                -        
+  cuda           2048    offload      sdpa    lru   ram              25           8      True        174.96            174.96            174.96              139.06                2.57          0.24               19.67          7.93       3.22             True                -        
+  cuda           2048    offload      sdpa    lru   ssd              25           8     False       1321.52           1321.52           1321.52             1285.62             1047.39          0.03             1811.96          6.29      18.27             True O_DIRECT (Linux)        
+  cuda           2048    offload      sdpa    lru   ssd              25           8      True        260.69            260.69            260.69              224.79               50.59          0.24               19.69          7.93       3.96             True O_DIRECT (Linux)        
+  cuda           2048    offload      sdpa    lru   ram              50          16     False        610.25            610.25            610.25              574.35              399.06          0.03             1207.97         12.58       4.74             True                -        
+  cuda           2048    offload      sdpa    lru   ram              50          16      True        140.21            140.21            140.21              104.30                1.71          0.48               13.38         13.70       2.24             True                -        
+  cuda           2048    offload      sdpa    lru   ssd              50          16     False       1295.19           1295.19           1295.19             1259.29             1022.34          0.03             1811.96         12.58      15.07             True O_DIRECT (Linux)        
+  cuda           2048    offload      sdpa    lru   ssd              50          16      True        190.61            190.61            190.61              154.71                7.93          0.48               13.39         13.70       2.66             True O_DIRECT (Linux)        
+  cuda           2048 hf_default     eager      -  none             100           0     False         38.23             38.23             38.23                   -                0.00             -                   -             -       0.33             True                -        
+  cuda           2048    offload     eager    h2o   ram              50          16     False        380.04            380.04            380.04              344.14              223.73          0.45              679.49         12.58       3.00             True                -        
+
+All outputs match the default cache: True
+Wrote phase6_hf.csv and phase6_hf.png to results/t4
