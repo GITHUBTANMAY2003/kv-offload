@@ -25,11 +25,18 @@ list of configurations is run N times and the timings are medians.
 Outputs: results/phase6_hf.csv, results/phase6_hf.png. Rows from other devices are kept.
 
     python bench/bench_hf.py [--prompt-lengths 1024 2048] [--block-size 64] [--rounds 1]
+
+For slow disks and short sessions (Colab), both off by default:
+
+  --time-limit S   stop one of our configurations after S seconds and keep what was measured so far.
+                   The `stopped` column says where. No ms_per_token if it stopped before the second new token.
+  --append         keep this device's rows for other prompt lengths, so each length can be its own run
 """
 
 from __future__ import annotations
 
 import argparse
+import math
 import statistics
 import time
 from pathlib import Path
@@ -67,15 +74,20 @@ def sync(device):
         torch.mps.synchronize()
 
 
+class TimeLimitReached(Exception):
+    pass
+
+
 class FirstTokenTimer(BaseStreamer):
-    """generate() calls put() with the prompt, then with each new token. Notes when the first new one arrives."""
+    """generate() calls put() with the prompt, then with each new token. Keeps them, and
+    notes when the first new one arrives."""
 
     def __init__(self, cache):
-        self.cache, self.calls, self.first = cache, 0, None
+        self.cache, self.tokens, self.first = cache, [], None
 
     def put(self, value):
-        self.calls += 1
-        if self.calls == 2:
+        self.tokens.append(value.view(-1))
+        if len(self.tokens) == 2:
             if self.cache is not None:
                 self.cache.manager.reset_stats()
             self.first = time.perf_counter()
@@ -99,22 +111,38 @@ def configs(n_blocks):
     yield "offload", "eager", "h2o", "ram", 50, gpu, n_blocks - gpu, 0, False
 
 
-def run_once(model, prompt, new, block_size, cfg):
-    """One generation. Returns (tokens, measurements)."""
+def run_once(model, prompt, new, block_size, cfg, time_limit=None):
+    """One generation. Returns (tokens, measurements). Only our configurations have a time limit."""
     _, _, policy, _, _, gpu, cpu, ssd, prefetch = cfg
     cache = None
     if gpu:
         cache = OffloadedCache(model, gpu, cpu, ssd, policy=policy, prefetch=prefetch, block_size=block_size,
                                scratch_dir=ROOT / "scratch" / "kv_ssd")
+    timer, stopped, hook = FirstTokenTimer(cache), "", None
     try:
-        timer = FirstTokenTimer(cache)
         sync(model.device)
         t0 = time.perf_counter()
-        out = generate_greedy(model, prompt, new, cache, min_new_tokens=new, streamer=timer)
+        if cache is not None and time_limit is not None:
+            def check_time(*_):  # runs before every forward pass: each prefill chunk and each new token
+                if time.perf_counter() - t0 > time_limit:
+                    raise TimeLimitReached
+
+            hook = model.register_forward_pre_hook(check_time)
+        try:
+            out = generate_greedy(model, prompt, new, cache, min_new_tokens=new, streamer=timer)
+        except TimeLimitReached:
+            out = torch.cat(timer.tokens)[None]  # the prompt and the new tokens so far
+            done = out.shape[1] - prompt.shape[1]
+            stopped = f"after {done} new tokens" if done else f"in prefill, at token {cache.get_seq_length()}"
         sync(model.device)
         t1 = time.perf_counter()
-        steps = new - 1  # the first new token comes out of the prefill
+        steps = out.shape[1] - prompt.shape[1] - 1  # the first new token comes out of the prefill
+        if steps < 1:  # stopped before any decode step: nothing to report per token
+            return out.cpu(), dict(ms_per_token=math.nan, prefill_s=math.nan, stall_ms_per_token=math.nan,
+                                   stopped=stopped, ssd_cache_bypass=cache.manager.ssd.cache_bypass if ssd else "-")
         m = dict(ms_per_token=1000 * (t1 - timer.first) / steps, prefill_s=timer.first - t0, stall_ms_per_token=0.0)
+        if time_limit is not None:
+            m["stopped"] = stopped
         if cache is not None:
             mgr, s = cache.manager, cache.manager.stats
             slices = s.prefetch_hits + s.prefetch_late  # one layer of one block each
@@ -125,11 +153,13 @@ def run_once(model, prompt, new, block_size, cfg):
                      ssd_cache_bypass=mgr.ssd.cache_bypass if ssd else "-")
         return out.cpu(), m
     finally:
+        if hook is not None:
+            hook.remove()
         if cache is not None:
             cache.close()
 
 
-def bench(model, tok, lengths, new, block_size, rounds):
+def bench(model, tok, lengths, new, block_size, rounds, time_limit=None):
     device = model.device
     ids = tok(TEXT * (max(lengths) // 30 + 1), return_tensors="pt").input_ids.to(device)
     assert ids.shape[1] >= max(lengths), "repeated text is too short"
@@ -144,15 +174,18 @@ def bench(model, tok, lengths, new, block_size, rounds):
             for cfg in configs(n_blocks):
                 name, attn = cfg[:2]
                 model.set_attn_implementation(attn)
-                out, m = run_once(model, ids[:, :length], new, block_size, cfg)
+                out, m = run_once(model, ids[:, :length], new, block_size, cfg, time_limit)
                 if name == "hf_default":
                     references.setdefault((length, attn), out)
                 key = (length, n_blocks, cfg)
                 samples.setdefault(key, []).append(m)
-                matches[key] = matches.get(key, True) and torch.equal(out, references[(length, attn)])
+                if out.shape[1] > length:  # a stopped run is compared on the tokens it got to
+                    expected = references[(length, attn)][:, : out.shape[1]]
+                    matches[key] = matches.get(key, True) and torch.equal(out, expected)
                 print(f"  round {r + 1} T={length} {name} {attn} {cfg[3]} {cfg[4]}% prefetch={cfg[8]}: "
                       f"{m['ms_per_token']:.1f} ms/token, stall {m['stall_ms_per_token']:.1f}, "
-                      f"prefill {m['prefill_s']:.1f} s, match {matches[key]}", flush=True)
+                      f"prefill {m['prefill_s']:.1f} s, match {matches.get(key, '-')}"
+                      + (f", STOPPED {m['stopped']}" if m.get("stopped") else ""), flush=True)
 
     rows = []
     for (length, n_blocks, cfg), ms in samples.items():
@@ -166,7 +199,7 @@ def bench(model, tok, lengths, new, block_size, rounds):
             row[k] = statistics.median(m[k] for m in ms)
         row["ms_per_token_min"] = min(m["ms_per_token"] for m in ms)
         row["ms_per_token_max"] = max(m["ms_per_token"] for m in ms)
-        row["matches_default"] = matches[(length, n_blocks, cfg)]
+        row["matches_default"] = matches.get((length, n_blocks, cfg))  # None: no new token to compare
         rows.append(row)
     for row in rows:
         if row["config"] != "hf_default":
@@ -192,7 +225,9 @@ def plot(df, path):
         colors = [GRAY if r.config != "offload" else ORANGE if r.prefetch else BLUE for r in d.itertuples()]
         ax.barh(y, d.ms_per_token, height=0.62, color=colors)
         for yi, v in zip(y, d.ms_per_token):
-            ax.text(v + d.ms_per_token.max() * 0.01, yi, f"{v:.0f}", va="center", color=INK, fontsize=9)
+            ax.text((0 if math.isnan(v) else v) + d.ms_per_token.max() * 0.01, yi,
+                    "stopped by the time limit" if math.isnan(v) else f"{v:.0f}",
+                    va="center", color=INK, fontsize=9)
         ax.set_yticks(y, [label(r) for r in d.itertuples()], color=INK, fontsize=9)
         ax.invert_yaxis()
         ax.set_xlim(0, d.ms_per_token.max() * 1.12)
@@ -220,6 +255,9 @@ def main():
     parser.add_argument("--new-tokens", type=int, default=64)
     parser.add_argument("--block-size", type=int, default=64, help="tokens per block")
     parser.add_argument("--rounds", type=int, default=1, help="times to repeat every configuration")
+    parser.add_argument("--time-limit", type=float, help="seconds per configuration of ours (default: none)")
+    parser.add_argument("--append", action="store_true", help="keep this device's rows for other prompt lengths")
+    parser.add_argument("--results-dir", type=Path, default=RESULTS, help="folder for the CSV and charts")
     args = parser.parse_args()
 
     device = best_device()
@@ -227,23 +265,27 @@ def main():
     model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=dtype).to(device).eval()
     print(f"{MODEL} on {device.type}, {dtype}, {args.block_size} tokens per block, {args.rounds} rounds")
     df = bench(model, AutoTokenizer.from_pretrained(MODEL), args.prompt_lengths, args.new_tokens, args.block_size,
-               args.rounds)
+               args.rounds, args.time_limit)
 
-    RESULTS.mkdir(exist_ok=True)
-    csv = RESULTS / "phase6_hf.csv"
+    out_dir = args.results_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    csv = out_dir / "phase6_hf.csv"
     if csv.exists():  # keep the rows of other devices
         old = pd.read_csv(csv)
-        df = pd.concat([old[old.device != device.type], df], ignore_index=True)
+        keep = old.device != device.type
+        if args.append:
+            keep |= ~old.prompt_tokens.isin(args.prompt_lengths)
+        df = pd.concat([old[keep], df], ignore_index=True)
     df.to_csv(csv, index=False, float_format="%.4f")
-    plot(df, RESULTS / "phase6_hf.png")
+    plot(df, out_dir / "phase6_hf.png")
 
     show = ["device", "prompt_tokens", "config", "attention", "policy", "spill", "gpu_budget_pct", "gpu_blocks",
             "prefetch", "ms_per_token", "ms_per_token_min", "ms_per_token_max", "extra_ms_per_token",
             "stall_ms_per_token", "gpu_hit_rate", "moved_mb_per_token", "gpu_cache_mb", "prefill_s",
-            "matches_default", "ssd_cache_bypass"]
+            "matches_default", "ssd_cache_bypass"] + (["stopped"] if "stopped" in df else [])
     print("\n" + df[show].to_string(index=False, float_format=lambda x: f"{x:.2f}", na_rep="-"))
-    print(f"\nAll outputs match the default cache: {bool(df.matches_default.all())}")
-    print("Wrote results/phase6_hf.csv and results/phase6_hf.png")
+    print(f"\nAll outputs match the default cache: {bool(df.matches_default.dropna().astype(bool).all())}")
+    print(f"Wrote phase6_hf.csv and phase6_hf.png to {out_dir}")
 
 
 if __name__ == "__main__":

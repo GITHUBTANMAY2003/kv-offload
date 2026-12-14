@@ -14,7 +14,8 @@ from kvoff.tiers.ssd import SSDTier
 
 BS = 16
 POLICIES = ["lru", "h2o"]
-DEVICES = ["cpu"] + (["mps"] if torch.backends.mps.is_available() else [])
+DEVICES = ["cpu"] + (["mps"] if torch.backends.mps.is_available() else []) + (
+    ["cuda"] if torch.cuda.is_available() else [])
 
 
 def make_model(seed: int = 0, device: str = "cpu") -> TinyGPT:

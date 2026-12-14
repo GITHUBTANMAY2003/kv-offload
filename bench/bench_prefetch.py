@@ -249,6 +249,7 @@ def main():
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--devices", nargs="+")
+    parser.add_argument("--results-dir", type=Path, default=RESULTS, help="folder for the CSV and charts")
     args = parser.parse_args()
     if not CKPT.exists():
         raise SystemExit(f"{CKPT.relative_to(ROOT)} not found: run scripts/train_tiny.py first")
@@ -267,9 +268,10 @@ def main():
         print(f"Benchmarking on {dev.type} (warmup={args.warmup}, repeats={args.repeats})")
         rows += bench_device(dev, cfg, args.warmup, args.repeats)
 
-    RESULTS.mkdir(exist_ok=True)
+    out_dir = args.results_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
     df = pd.DataFrame(rows)
-    csv = RESULTS / "phase5_prefetch.csv"
+    csv = out_dir / "phase5_prefetch.csv"
     if args.devices and csv.exists():  # keep the other devices' rows from the previous run
         old = pd.read_csv(csv)
         old = old[~old.device.isin([d.type for d in devices])]
@@ -277,8 +279,8 @@ def main():
         order = {"cpu": 0, "mps": 1, "cuda": 2}
         df = df.sort_values("device", key=lambda c: c.map(order), kind="stable").reset_index(drop=True)
     df.to_csv(csv, index=False, float_format="%.4f")
-    plot_stall(df, RESULTS / "phase5_stall.png")
-    plot_breakdown(df, RESULTS / "phase5_breakdown.png")
+    plot_stall(df, out_dir / "phase5_stall.png")
+    plot_breakdown(df, out_dir / "phase5_breakdown.png")
 
     pd.set_option("display.width", 250)
     pd.set_option("display.max_columns", 30)
@@ -287,7 +289,7 @@ def main():
             "outputs_match"]
     print("\n" + df[show].to_string(index=False, float_format=lambda x: f"{x:.2f}", na_rep="-"))
     print(f"\nAll outputs match the uncached baseline: {bool(df['outputs_match'].all())}")
-    print("Wrote results/phase5_prefetch.csv, results/phase5_stall.png, results/phase5_breakdown.png")
+    print(f"Wrote phase5_prefetch.csv, phase5_stall.png, phase5_breakdown.png to {out_dir}")
 
 
 if __name__ == "__main__":

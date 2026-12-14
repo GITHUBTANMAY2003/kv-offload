@@ -15,7 +15,8 @@ from kvoff.prefetch import PrefetchError
 
 BS = 16
 POLICIES = ["lru", "h2o"]
-DEVICES = ["cpu"] + (["mps"] if torch.backends.mps.is_available() else [])
+DEVICES = ["cpu"] + (["mps"] if torch.backends.mps.is_available() else []) + (
+    ["cuda"] if torch.cuda.is_available() else [])
 SPILLS = {"ram": (3, 5, 0), "ssd": (3, 1, 4)}  # (gpu, cpu, ssd) blocks for an 8-block sequence
 
 

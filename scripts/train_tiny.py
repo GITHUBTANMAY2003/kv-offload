@@ -1,6 +1,6 @@
 """Phase 1: train the from-scratch tiny GPT on Tiny Shakespeare.
 
-Downloads the dataset into data/, trains on MPS if available (else CPU) for a
+Downloads the dataset into data/, trains on CUDA or MPS if available (else CPU) for a
 fixed time budget, prints train/val loss as it goes, saves a checkpoint into
 checkpoints/, and prints a generated sample at the end.
 
@@ -35,6 +35,8 @@ def load_text() -> str:
 
 
 def pick_device() -> torch.device:
+    if torch.cuda.is_available():
+        return torch.device("cuda")
     if torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
